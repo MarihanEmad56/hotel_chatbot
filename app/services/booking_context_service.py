@@ -11,6 +11,7 @@ BOOKING_CONTEXT_FIELDS = {
     "current_city_id",
     "last_room_type_ids",
     "last_hotel_ids",
+    "room_search_criteria",
     "current_room_type_id",
     "current_service_code",
     "current_topic",
