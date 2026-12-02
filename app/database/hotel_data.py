@@ -1,1435 +1,7804 @@
-"""RAG layer for the hotel chatbot (version 2).
+"""ALL hotel data for the chatbot in ONE file. Edit THIS file, then run:
 
-hotel data -> text chunks -> embeddings (Ollama bge-m3) -> rag_index.json -> retrieval -> friendly answer.
+    python -m app.database.load_hotel_data
 
-What is new compared to version 1:
-  * Searches ALL hotels (no more sticking to the last hotel of the chat).
-    If the customer names a city or a hotel, only that city/hotel is searched.
-  * Chunks are bilingual (English + Arabic, including Egyptian words like "ع البحر").
-  * New chunks: services, room views, restaurants, cleanliness, city summaries,
-    all-hotels list, cleanliness ranking.
-  * Hybrid search: embeddings + keyword match. If Ollama embeddings fail, keyword search still works.
-  * Friendly replies for greetings, thanks, and rude/confused messages (no model needed).
-  * Replies in the customer's language (Arabic or English) and never invents facts.
-  * Price / booking / offer questions are left to the old exact code path (returns None).
+(then:  python build_rag_index.py)
+
+How to use it with real hotel data
+- Find the hotel by "name", change the text/numbers, save, run the loader.
+- Set "data_status": "VERIFIED" for a hotel once its data is real. Use "SAMPLE" for made-up data.
+- "rooms": one entry per room type. "view" is what the chatbot answers for views
+  (Sea View, Panoramic Sea View, Beachfront, Garden View, Park View, Pool View, Lagoon View...).
+- "cleanliness_score" is out of 10. Put None if you do not have it.
+- "faqs": (language "en" or "ar", category, question, answer). Add or remove lines freely.
+- "services": codes must exist in FACILITIES (add a new code there first).
+- Room PRICES are not in this file. They stay in the rate plans created by seed.py / sample_seed.py.
+
+All values below are SAMPLE data made for the project, NOT official Rixos information.
 """
-import json
-import logging
-import math
-import os
-import re
-from pathlib import Path
-
-import httpx
-from sqlalchemy import select
-from sqlalchemy.orm import Session
-
-from app.database.models import HotelProperty
-from app.services.llm_service import generate_response
-
-# Arabic words for views and facilities
-VIEW_AR = {
-    "Sea View": "إطلالة بحرية (ع البحر)",
-    "Panoramic Sea View": "إطلالة بانورامية على البحر",
-    "Beach Side View": "إطلالة على الشاطئ (جنب البحر)",
-    "Beachfront": "على البحر مباشرة",
-    "Garden View": "إطلالة على الحديقة",
-    "Park View": "إطلالة على الحديقة الكبيرة",
-    "Pool View": "إطلالة على المسبح",
-    "Lagoon View": "إطلالة على اللاجون",
-    "Resort View": "إطلالة على المنتجع",
-}
-
-FACILITY_AR = {
-    "SWIMMING_POOL": "مسابح", "KIDS_POOL": "مسبح أطفال", "PRIVATE_BEACH": "شاطئ خاص",
-    "BEACH_CLUB": "بيتش كلوب", "SPA": "سبا", "GYM": "جيم", "KIDS_CLUB": "نادي أطفال",
-    "WATER_SPORTS": "رياضات مائية", "ENTERTAINMENT": "ترفيه ليلي", "AQUA_PARK": "أكوا بارك",
-    "RESTAURANT": "مطاعم وبارات", "ROOM_SERVICE": "خدمة غرف", "CONCIERGE": "كونسيرج",
-    "LAUNDRY": "مغسلة", "AIRPORT_TRANSFER": "توصيل من وإلى المطار", "PARKING": "ركن سيارات",
-    "MEETING_ROOMS": "قاعات اجتماعات", "SHUTTLE": "شاتل داخلي", "SPORTS_COURTS": "ملاعب",
-    "LIBRARY_LOUNGE": "لاونج للقراءة", "WIFI_HOTEL": "واي فاي مجاني",
-    "HOUSEKEEPING": "نظافة يومية للغرف", "MEDICAL": "دكتور تحت الطلب",
-    "SHOP": "محل هدايا", "BUSINESS_CENTER": "بيزنس سنتر", "BABYSITTING": "رعاية أطفال",
-    "DIVING_CENTER": "غطس وسنوركلينج",
-    "INDOOR_POOL": "مسبح داخلي", "CONFERENCE_FACILITIES": "قاعات مؤتمرات",
-}
-
-logger = logging.getLogger(__name__)
-
-OLLAMA_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
-EMBED_MODEL = os.getenv("EMBED_MODEL", "bge-m3")
-INDEX_PATH = Path(os.getenv("RAG_INDEX_PATH", "rag_index.json"))
-RAG_MIN_SCORE = float(os.getenv("RAG_MIN_SCORE", "0.45"))
-RAG_TOP_K = int(os.getenv("RAG_TOP_K", "6"))
-
-_INDEX: list[dict] | None = None
-
-HOTEL_AR = {
-    "Club Privé by Rixos Sharm El Sheikh": "كلوب بريفيه باي ريكسوس شرم الشيخ",
-    "Rixos Alamein": "ريكسوس العلمين",
-    "Rixos Montaza Alexandria": "ريكسوس المنتزه الإسكندرية",
-    "Rixos Premium Alamein": "ريكسوس بريميوم العلمين الجديدة",
-    "Rixos Premium Magawish Suites & Villas": "ريكسوس بريميوم مجاويش سويتس آند فيلاز",
-    "Rixos Premium Seagate": "ريكسوس بريميوم سيجيت",
-    "Rixos Radamis Sharm El Sheikh": "ريكسوس راداميس شرم الشيخ",
-    "Rixos Sharm El Sheikh": "ريكسوس شرم الشيخ",
-}
-
-
-# ---------------------------------------------------------------- helpers
-def norm(text: str) -> str:
-    t = (text or "").lower()
-    t = re.sub(r"[\u064b-\u065f\u0670\u0640]", "", t)
-    t = re.sub("[أإآ]", "ا", t)
-    t = t.replace("ى", "ي").replace("ة", "ه").replace("é", "e")
-    return t
-
-
-def is_arabic(text: str) -> bool:
-    return bool(re.search(r"[\u0600-\u06ff]", text or ""))
-
-
-def _j(v):
-    return ", ".join(str(x) for x in v) if v else ""
-
-
-def _yn(v):
-    return "yes / ايوه" if v else "no / لا"
-
-
-STOP = set("""the a an is are of in at on to for and or do does you your have has what which how can i me my we
-with there any want need please about hotel hotels rixos room rooms ايه فين هل في فيه عايز عايزه عندكم عندك
-من علي على الي اللي ده دي دا انا انت لو ممكن كام ايه""".split())
-
-
-def tokens(text: str) -> set[str]:
-    out = set()
-    for w in re.findall(r"[a-z0-9\u0600-\u06ff]+", norm(text)):
-        w = re.sub(r"^(ال|وال|بال)", "", w) if is_arabic(w) else w
-        if w in STOP or len(w) < (2 if is_arabic(w) else 3):
-            continue
-        out.add(w)
-    return out
-
-
-# ---------------------------------------------------------- 1) DB -> chunks
-def build_chunks(db: Session) -> list[dict]:
-    chunks: list[dict] = []
-    hotels = db.execute(
-        select(HotelProperty).where(HotelProperty.is_active.is_(True)).order_by(HotelProperty.id)
-    ).scalars().all()
-
-    overview, by_city, view_map, clean_rank = [], {}, {}, []
-
-    for h in hotels:
-        city_en = h.city.name_en if h.city else ""
-        city_ar = h.city.name if h.city else ""
-        name_ar = HOTEL_AR.get(h.name, "")
-        head = f"Hotel: {h.name} / {name_ar} ({city_en} / {city_ar})"
-        meta = {"hotel_id": h.id, "hotel_name": h.name, "city_en": city_en, "city_ar": city_ar}
-        p = h.profile
-        stars = p.star_rating if p else ""
-
-        overview.append(f"{h.name} / {name_ar} - {city_en} / {city_ar} - {stars} stars")
-        by_city.setdefault((city_en, city_ar), []).append(f"{h.name} / {name_ar}")
-
-        # --- hotel profile
-        if p:
-            chunks.append({**meta, "kind": "hotel", "text": (
-                f"{head}. Address: {h.address or ''}. Stars: {stars}. {p.description or ''} "
-                f"Highlights: {_j(p.highlights)}. Check-in {p.check_in_time or ''}, check-out {p.check_out_time or ''}. "
-                f"Reception: {p.reception_hours or ''}. Accessibility: {p.accessibility_information or ''}")})
-            if p.service_information:
-                chunks.append({**meta, "kind": "services_text", "text": f"{head}. Services and overview / الخدمات: {p.service_information}"})
-        else:
-            chunks.append({**meta, "kind": "hotel", "text": f"{head}. Address: {h.address or ''}"})
-
-        # --- facilities / services
-        fac_lines = []
-        for l in h.facility_links:
-            if not l.is_available or not l.facility:
-                continue
-            f = l.facility
-            ar = FACILITY_AR.get(f.code, "")
-            extra = []
-            if l.additional_charge:
-                extra.append("extra charge / بمصاريف إضافية")
-            if l.reservation_required:
-                extra.append("reservation needed / محتاج حجز")
-            fac_lines.append(f"{f.name} / {ar}" + (f" ({'; '.join(extra)})" if extra else ""))
-        if fac_lines:
-            chunks.append({**meta, "kind": "services", "text": (
-                f"{head}. Services and facilities / الخدمات والمرافق (pool مسبح, beach شاطئ, spa سبا, gym جيم, wifi واي فاي, "
-                f"kids club نادي أطفال, parking جراج, airport transfer توصيل): " + "; ".join(fac_lines))})
-
-        # --- rooms + views
-        views_here: dict[str, list[str]] = {}
-        for r in h.room_types:
-            if not r.is_active:
-                continue
-            view = r.view_type or "Resort View"
-            view_ar = VIEW_AR.get(view, "")
-            views_here.setdefault(view, []).append(r.name)
-            feats = [lk.feature.name for lk in r.feature_links if lk.is_available and lk.feature]
-            price = f"From {r.base_price:,.0f} {r.base_price_currency_code or 'EGP'} per night (indicative)." if r.base_price else ""
-            chunks.append({**meta, "kind": "room", "room_id": r.id, "text": (
-                f"{head}. Room: {r.name} / {r.name_ar or ''}. Type: {r.accommodation_type}, {r.room_category or ''}. "
-                f"Bed / السرير: {r.bed_type or ''} ({'سريرين منفصلين / two single beds' if 'twin' in (r.bed_type or '').lower() else 'سرير واحد كبير / one big bed'}). View / الإطلالة: {view} / {view_ar}. Size: {r.room_size_sqm or ''} sqm. "
-                f"Max adults {r.max_adults}, max children {r.max_children}. Balcony: {_yn(r.has_balcony)}. Terrace: {_yn(r.has_terrace)}. "
-                f"Private pool: {_yn(r.has_private_pool)}. {price} Features: {_j(feats)}. "
-                f"{r.description or ''} {r.description_ar or ''}")})
-        if views_here:
-            lines = []
-            for v, names in sorted(views_here.items()):
-                lines.append(f"{v} / {VIEW_AR.get(v, '')}: {len(names)} rooms ({_j(names[:6])}{'...' if len(names) > 6 else ''})")
-                view_map.setdefault(v, []).append(f"{h.name} ({len(names)} rooms)")
-            chunks.append({**meta, "kind": "views", "text": (
-                f"{head}. Room views available / الإطلالات المتاحة (sea view إطلالة بحرية ع البحر, garden حديقة, pool مسبح): " + "; ".join(lines))})
-
-        # --- policies, cleanliness, FAQs, restaurants
-        for pol in h.policies:
-            if not pol.is_active:
-                continue
-            if pol.policy_type == "CLEANLINESS":
-                score = (pol.conditions or {}).get("cleanliness_score")
-                if score is not None:
-                    clean_rank.append((float(score), h.name, name_ar))
-                chunks.append({**meta, "kind": "cleanliness", "text": (
-                    f"{head}. Cleanliness and hygiene / النظافة والتعقيم. Cleanliness score: {score}/10 (sample). {pol.description}")})
-            else:
-                chunks.append({**meta, "kind": "policy", "text": f"{head}. Policy ({pol.policy_type}): {pol.title}. {pol.description}"})
-        for f in h.faqs:
-            if f.is_active:
-                chunks.append({**meta, "kind": "faq", "text": f"{head}. Q: {f.question} A: {f.answer}"})
-        rests = [rs for rs in h.restaurants if rs.is_active]
-        if rests:
-            chunks.append({**meta, "kind": "restaurant", "text": (
-                f"{head}. Restaurants and dining / المطاعم: " + "; ".join(
-                    f"{rs.name} ({rs.venue_type}, {rs.cuisine or ''}{', reservation needed' if rs.reservation_required else ''})"
-                    for rs in rests))})
-
-    # --- global chunks (hotel_id None)
-    g = {"hotel_id": None, "hotel_name": "", "city_en": "", "city_ar": ""}
-    chunks.append({**g, "kind": "global", "text": "All hotels / كل الفروع والفنادق: " + "; ".join(overview)})
-    for (c_en, c_ar), names in by_city.items():
-        chunks.append({**g, "kind": "global_city", "city_en": c_en, "city_ar": c_ar, "text": (
-            f"Hotels in {c_en} / الفنادق في {c_ar}: " + "; ".join(names))})
-    if view_map:
-        chunks.append({**g, "kind": "global", "text": "Which hotels have which room views / مين عنده اطلالة ايه: " + " | ".join(
-            f"{v} / {VIEW_AR.get(v, '')}: {_j(hs)}" for v, hs in sorted(view_map.items()))})
-    if clean_rank:
-        clean_rank.sort(reverse=True)
-        chunks.append({**g, "kind": "global_ranking", "text": (
-            "Cleanliness ranking, cleanest hotel first / ترتيب النظافة، الأنظف الأول (sample scores out of 10): " + "; ".join(
-                f"{n} / {a} = {s}" for s, n, a in clean_rank))})
-    return chunks
-
-
-# ------------------------------------------------------------ 2) embeddings
-def embed_sync(texts: list[str]) -> list[list[float]]:
-    out = []
-    for i in range(0, len(texts), 16):
-        r = httpx.post(f"{OLLAMA_URL}/api/embed", json={"model": EMBED_MODEL, "input": texts[i:i + 16]}, timeout=600)
-        r.raise_for_status()
-        out.extend(r.json()["embeddings"])
-    return out
-
-
-async def embed_async(text: str) -> list[float]:
-    async with httpx.AsyncClient(timeout=30) as c:
-        r = await c.post(f"{OLLAMA_URL}/api/embed", json={"model": EMBED_MODEL, "input": [text]})
-        r.raise_for_status()
-        return r.json()["embeddings"][0]
-
-
-def _norm_vec(v):
-    n = math.sqrt(sum(x * x for x in v)) or 1.0
-    return [x / n for x in v]
-
-
-def _cos(a, b):
-    return sum(x * y for x, y in zip(a, b))
-
-
-# ---------------------------------------------------------- 3) build / load
-def build_index(db: Session) -> int:
-    chunks = build_chunks(db)
-    vecs = embed_sync([c["text"] for c in chunks])
-    for c, v in zip(chunks, vecs):
-        c["vec"] = _norm_vec(v)
-    INDEX_PATH.write_text(json.dumps(chunks, ensure_ascii=False), encoding="utf-8")
-    return len(chunks)
-
-
-def load_index() -> list[dict]:
-    global _INDEX
-    if _INDEX is None:
-        _INDEX = json.loads(INDEX_PATH.read_text(encoding="utf-8")) if INDEX_PATH.exists() else []
-        for c in _INDEX:
-            c["_tok"] = tokens(c["text"])
-    return _INDEX
-
-
-# ------------------------------------------------- 4) which hotel / city?
-CITY_ALIASES = [  # longest first
-    ("new alamein", {"New Alamein"}), ("العلمين الجديده", {"New Alamein"}), ("علمين الجديده", {"New Alamein"}),
-    ("alamein", {"Alamein", "New Alamein"}), ("علمين", {"Alamein", "New Alamein"}),
-    ("alexandria", {"Alexandria"}), ("alex", {"Alexandria"}), ("اسكندريه", {"Alexandria"}), ("سكندريه", {"Alexandria"}),
-    ("sharm", {"Sharm El Sheikh"}), ("شرم", {"Sharm El Sheikh"}),
-    ("hurghada", {"Hurghada"}), ("غردقه", {"Hurghada"}),
-]
-HOTEL_ALIASES = [  # (alias, hotel name)
-    ("montaza", "Rixos Montaza Alexandria"), ("منتزه", "Rixos Montaza Alexandria"),
-    ("premium alamein", "Rixos Premium Alamein"), ("بريميوم العلمين", "Rixos Premium Alamein"),
-    ("seagate", "Rixos Premium Seagate"), ("سيجيت", "Rixos Premium Seagate"),
-    ("magawish", "Rixos Premium Magawish Suites & Villas"), ("مجاويش", "Rixos Premium Magawish Suites & Villas"),
-    ("radamis", "Rixos Radamis Sharm El Sheikh"), ("راداميس", "Rixos Radamis Sharm El Sheikh"),
-    ("prive", "Club Privé by Rixos Sharm El Sheikh"), ("بريفيه", "Club Privé by Rixos Sharm El Sheikh"),
-]
-
-
-def detect_scope(message: str):
-    m = norm(message)
-    hotel_names = {name for alias, name in HOTEL_ALIASES if alias in m}
-    if hotel_names:
-        return {"hotels": hotel_names, "cities": None}
-    found: set = set()
-    for alias, cities in CITY_ALIASES:
-        if re.search(r"(?<![a-z\u0600-\u06ff])(?:ال|وال|بال|لل|ل|ب|و)?" + re.escape(alias), m):
-            found |= set(cities)
-    if found:
-        return {"hotels": None, "cities": found}
-    return {"hotels": None, "cities": None}
-
-
-KIND_HINTS = [
-    (r"نظاف|نضاف|نضيف|clean|hygien|housekeep|تعقيم", {"cleanliness": 0.25, "global_ranking": 0.45}),
-    (r"اطلاله|إطلاله|ع البحر|علي البحر|على البحر|بحر|view|sea|garden|حديقه|مسبح.*اطلاله|pool view", {"views": 0.25, "room": 0.05, "global": 0.1}),
-    (r"خدمات|خدمه|مرافق|service|facilit|amenit|واي فاي|wifi|wi-fi|spa|سبا|جيم|gym|beach|شاطي|مسبح|pool|اطفال|kids|parking|جراج|مطار|airport", {"services": 0.25, "faq": 0.05}),
-    (r"مطعم|مطاعم|اكل|restaurant|dining|food|breakfast|فطار", {"restaurant": 0.25}),
-    (r"فروع|فرع|branches|branch|which hotels|list|كل الفنادق|افضل|احسن|best|recommend|انظف|cleanest|top", {"global": 0.2, "global_city": 0.15, "global_ranking": 0.1}),
-    (r"سياس|policy|policies|check.?in|check.?out|الغاء|cancel|pets|حيوان|smok|تدخين", {"policy": 0.2}),
-]
-
-PRICE_WORDS = re.compile(
-    r"سعر|اسعار|بكام|بكم|تكلف|كام جنيه|price|prices|cost|how much|rate|rates|tariff|"
-    r"احجز|حجز|book|reserve|reservation|availab|متاح.*(يوم|تاريخ|ليل)|عرض|عروض|خصم|offer|promo|discount|"
-    r"ليله|ليالي|nights?\b")
-
-
-# ------------------------------------------------------ 5) friendly small talk
-def small_talk(message: str, arabic: bool) -> str | None:
-    m = norm(message).strip(" ؟?!.,،")
-    if re.search(r"غبي|غبيه|حمار|بيئه|زباله|stupid|dumb|idiot|useless|you suck|waste", m):
-        return ("أنا آسف لو ما فهمتكش كويس. قولّي تحب تعرف إيه بالظبط (غرف، إطلالات، نظافة، خدمات، مطاعم) وأنا أساعدك."
-                if arabic else
-                "I'm sorry if I did not get that right. Tell me what you would like to know (rooms, views, cleanliness, services, restaurants) and I will help.")
-    if re.fullmatch(r"(شكرا|شكرا جزيلا|مرسي|تسلم|تسلمي|ميرسي|thanks|thank you|thx|ty)( .*)?", m):
-        return ("العفو! لو محتاج أي حاجة تانية أنا هنا." if arabic else "You're welcome! I'm here if you need anything else.")
-    if re.fullmatch(r"(باي|مع السلامه|سلام|bye|goodbye|see you)", m):
-        return ("مع السلامة! نتمنى نشوفك قريب." if arabic else "Goodbye! Hope to see you soon.")
-    if re.fullmatch(r"(انت مين|انتي مين|مين انت|who are you|what are you)", m):
-        return ("أنا مساعد النزلاء، بساعدك تعرف عن الفروع والغرف والإطلالات والنظافة والخدمات والمطاعم."
-                if arabic else
-                "I'm the guest assistant. I can help with branches, rooms, views, cleanliness, services and restaurants.")
-    if re.fullmatch(r"(ازيك|ازيكم|عامل ايه|عامل اي|عامله ايه|اخبارك ايه|how are you|how are you doing|whats up|what's up)", m):
-        return ("الحمد لله تمام! أقدر أساعدك في إيه النهاردة؟" if arabic else "I'm doing well, thank you! How can I help you today?")
-    if re.fullmatch(r"(hi|hello|hey|اهلا|اهلا وسهلا|مرحبا|السلام عليكم|صباح الخير|مساء الخير|good morning|good evening)", m):
-        return ("أهلاً بيك! تحب تعرف إيه عن الفنادق والغرف؟" if arabic else "Hello! What would you like to know about our hotels and rooms?")
-    if re.fullmatch(r"(مش فاهم|مش فاهمه|ايه ده|ايه|what|huh|\?+)", m):
-        return ("آسف لو كلامي مكنش واضح. قولي سؤالك تاني بكلمات بسيطة وأنا أرد عليك."
-                if arabic else "Sorry if I was not clear. Please ask again in a few simple words and I will answer.")
-    return None
-
-
-
-
-# ------------------------------------------- 5b) exact room / price answers
-# Rooms and prices come straight from the database (no model, no guessing).
-# The hotel / view / bed from the previous messages are remembered by reading
-# the recent chat, so a short "بكم" or "how much" keeps the same topic.
-SEA_VIEWS = {"Sea View", "Panoramic Sea View", "Beachfront", "Beach Side View"}
-GARDEN_VIEWS = {"Garden View", "Park View"}
-POOL_VIEWS = {"Pool View", "Lagoon View"}
-VIEW_SHORT_AR = {
-    "Sea View": "بحرية", "Panoramic Sea View": "بحرية بانورامية", "Beach Side View": "جنب الشاطئ",
-    "Beachfront": "على البحر مباشرة", "Garden View": "حديقة", "Park View": "حديقة",
-    "Pool View": "مسبح", "Lagoon View": "لاجون", "Resort View": "منتجع",
-}
-
-PURE_PRICE = re.compile(r"سعر|اسعار|بكام|بكم|تكلف|كام جنيه|price|prices|cost|how much|tariff")
-BOOKING_WORDS = re.compile(
-    r"احجز|حجز|book|reserve|reservation|availab|متاح|"
-    r"(?<![\u0600-\u06ff])(?:ال)?(?:عرض|عروض|خصم)(?![\u0600-\u06ff])|offer|promo|discount|"
-    r"ليله|ليالي|nights?\b|\d+ يوم|يوم \d|تاريخ|\bdate\b|check.?in|check.?out|من \d|الي \d")
-ROOM_WORDS = re.compile(r"غرف|اوض|جناح|سويت|room|suite|villa|فيلا|اطلاله|view|سرير|bed|بسرير")
-OTHER_TOPIC = re.compile(r"نظاف|نضاف|clean|خدمات|service|facilit|amenit|مطعم|مطاعم|restaurant|سياس|polic|فروع|branches")
-
-
-def _view_filter(m: str):
-    if re.search(r"بحر|\bsea\b|ocean|seaview|beachfront|شاطي", m):
-        return SEA_VIEWS, "sea"
-    if re.search(r"حديقه|garden|\bpark\b", m):
-        return GARDEN_VIEWS, "garden"
-    if re.search(r"(مسبح|pool|لاجون|lagoon).*(اطلاله|view|مطل)|(اطلاله|view|مطل).*(مسبح|pool|لاجون|lagoon)", m):
-        return POOL_VIEWS, "pool"
-    return None, None
-
-
-def _bed_filter(m: str):
-    if re.search(r"سريرين|توين|twin|two beds|separate beds", m):
-        return "twin"
-    if re.search(r"سرير واحد|بسرير واحد|سرير كبير|كينج|كنج|\bking\b|single bed|one bed|1 bed|double bed|دبل", m):
-        return "king"
-    return None
-
-
-def _scope_from_history(message: str, history) -> dict:
-    scope = detect_scope(message)
-    if scope["hotels"] or scope["cities"]:
-        return scope
-    for item in reversed(history or []):
-        sc = detect_scope(item.get("content") or "")
-        if sc["hotels"] or sc["cities"]:
-            return sc
-    return scope
-
-
-def _bed_text(bed: str, arabic: bool) -> str:
-    b = (bed or "").strip()
-    low = b.lower()
-    if not arabic:
-        return b
-    if low == "1 king bed":
-        return "سرير كينج واحد"
-    if low == "2 twin beds":
-        return "سريرين منفصلين"
-    if "twin" in low and "king" in low:
-        return "سرير كينج + سريرين منفصلين (غرف نوم متعددة)"
-    return b
-
-
-def _room_matches_bed(r, bed: str) -> bool:
-    low = (r.bed_type or "").lower()
-    if bed == "twin":
-        return "twin" in low
-    return low.strip() == "1 king bed"
-
-
-def structured_room_reply(message: str, history: list[dict] | None) -> str | None:
-    from app.database.session import SessionLocal  # local import: keeps import-time light
-
-    m = norm(message)
-    arabic = is_arabic(message)
-    price_q = bool(PURE_PRICE.search(m))
-    if BOOKING_WORDS.search(m) or OTHER_TOPIC.search(m):
-        return None
-    view_set, view_key = _view_filter(m)
-    bed = _bed_filter(m)
-    room_q = bool(ROOM_WORDS.search(m))
-    if not (price_q or ((view_set or bed) and room_q)):
-        return None
-
-    # A short follow-up ("بكم", "how much") keeps the hotel, view and bed of the last messages.
-    prev_customer = [x.get("content") or "" for x in (history or []) if x.get("sender_type") == "CUSTOMER"][-3:]
-    if price_q and not (view_set or bed) and len(m.split()) <= 5:
-        for old in reversed(prev_customer):
-            om = norm(old)
-            v, k = _view_filter(om)
-            b = _bed_filter(om)
-            if v or b:
-                view_set, view_key = v, k
-                bed = bed or b
-                break
-    scope = _scope_from_history(message, history)
-
-    db = SessionLocal()
-    try:
-        hotels = db.execute(
-            select(HotelProperty).where(HotelProperty.is_active.is_(True)).order_by(HotelProperty.id)
-        ).scalars().all()
-        if scope["hotels"]:
-            hotels = [h for h in hotels if h.name in scope["hotels"]]
-        elif scope["cities"]:
-            hotels = [h for h in hotels if h.city and h.city.name_en in scope["cities"]]
-        else:
-            if price_q:
-                names = "\n".join(f"- {HOTEL_AR.get(h.name, h.name) if arabic else h.name}" for h in hotels)
-                return (("تحبي تعرفي الأسعار في أنهي فرع؟\n" + names) if arabic
-                        else ("Which hotel would you like prices for?\n" + names))
-        # specific room name asked? (English name or Arabic name inside the message)
-        q_tok = tokens(message)
-        blocks, total = [], 0
-        for h in hotels:
-            rooms = [r for r in h.room_types if r.is_active]
-            named = [r for r in rooms if norm(r.name) in m or (r.name_ar and norm(r.name_ar) in m)]
-            if named:
-                rooms = named
-            if view_set:
-                rooms = [r for r in rooms if (r.view_type or "") in view_set]
-            if bed:
-                rooms = [r for r in rooms if _room_matches_bed(r, bed)]
-            if not rooms:
-                continue
-            rooms.sort(key=lambda r: (r.base_price is None, r.base_price or 0))
-            title = HOTEL_AR.get(h.name, h.name) if arabic else h.name
-            lines = [title]
-            for i, r in enumerate(rooms[:8], 1):
-                name = r.name  # official English room name (machine-translated Arabic names read badly)
-                view = r.view_type or ""
-                if arabic:
-                    price = f"{r.base_price:,.0f} جنيه في الليلة" if r.base_price else "السعر غير متاح"
-                    lines.append(f"{i}) {name}\n   السرير: {_bed_text(r.bed_type, True)}\n   الإطلالة: {VIEW_SHORT_AR.get(view, view)}\n   السعر: {price}")
-                else:
-                    price = f"{r.base_price:,.0f} EGP per night" if r.base_price else "price not available"
-                    lines.append(f"{i}) {name}\n   Bed: {_bed_text(r.bed_type, False)}\n   View: {view}\n   Price: {price}")
-            if len(rooms) > 8:
-                lines.append(f"و {len(rooms) - 8} غرف تانية مناسبة." if arabic else f"And {len(rooms) - 8} more matching rooms.")
-            blocks.append("\n".join(lines))
-            total += len(rooms)
-        if not blocks:
-            return ("مفيش غرف مسجلة بالمواصفات دي في الفرع ده. تحبي أدور لك بإطلالة أو سرير تاني؟" if arabic
-                    else "I could not find rooms with those details at this hotel. Would you like me to try another view or bed type?")
-        if arabic:
-            head = "دي الغرف المناسبة:" if (view_set or bed) else "دي الغرف وأسعارها:"
-            foot = "الأسعار تقريبية للتجربة (مش رسمية) وممكن تتغير حسب الموسم والعروض."
-            if len(blocks) > 1:
-                foot += "\nقوليلي أي فرع يهمك وأفصّل أكتر."
-        else:
-            head = "These rooms match:" if (view_set or bed) else "Rooms and prices:"
-            foot = "Prices are indicative sample estimates, not official, and may change with season and offers."
-            if len(blocks) > 1:
-                foot += "\nTell me which hotel you prefer and I will give more detail."
-        return head + "\n\n" + "\n\n".join(blocks) + "\n\n" + foot
-    finally:
-        db.close()
-
-
-# ------------------------------------- 5c) exact "room types" list answers
-# "What room types do you have?" is answered from the database only (no model),
-# so no room name is ever invented and none is missed.
-ROOM_LIST_Q = re.compile(
-    r"(انواع|نوع|اشكال|تصنيف|فئات|فئه).*(غرف|اوض|جناح|اجنحه|سويت|فيل|بنجل)|"
-    r"(غرف|اوض).*(انواع|نوع|اشكال)|"
-    r"room types?|types? of (the )?(rooms?|accommodations?|suites?)|kinds? of rooms?|"
-    r"what rooms|which rooms|list (of )?(the |all )?(rooms|suites)|rooms (do )?you have|rooms (are )?available|"
-    r"(ايه|اي|ايش|ايه هي|اي هي) (هي )?(ال)?(غرف|اوض|اجنحه)|(الغرف|الاوض) (الي|اللي) (عندكم|موجوده|متاحه)|عندكم (غرف|اوض) ايه|"
-    r"show (me )?(all )?(the )?rooms|all rooms")
-ACCOM_ORDER = ["ROOM", "SUITE", "VILLA", "BUNGALOW", "OTHER"]
-ACCOM_TITLE_AR = {"ROOM": "غرف", "SUITE": "أجنحة", "VILLA": "فيلات", "BUNGALOW": "بنجلوهات", "OTHER": "أنواع تانية"}
-ACCOM_TITLE_EN = {"ROOM": "Rooms", "SUITE": "Suites", "VILLA": "Villas", "BUNGALOW": "Bungalows", "OTHER": "Other"}
-
-
-def _accom_kind(r) -> str:
-    low = (r.name or "").lower()
-    if "bungalow" in low:
-        return "BUNGALOW"
-    if "villa" in low:
-        return "VILLA"
-    if "suite" in low:
-        return "SUITE"
-    t = (r.accommodation_type or "ROOM").upper()
-    return t if t in ACCOM_ORDER else ("ROOM" if t == "ROOM" else "OTHER")
-
-
-def _short_bed_ar(bed: str) -> str:
-    low = (bed or "").lower()
-    if low.strip() == "1 king bed":
-        return "سرير كينج"
-    if low.strip() == "2 twin beds":
-        return "سريرين"
-    return "غرف نوم متعددة"
-
-
-def _short_bed_en(bed: str) -> str:
-    low = (bed or "").lower()
-    if low.strip() == "1 king bed":
-        return "king bed"
-    if low.strip() == "2 twin beds":
-        return "twin beds"
-    return "multiple bedrooms"
-
-
-def _group_rooms(rooms) -> dict:
-    groups: dict[str, list] = {}
-    for r in sorted(rooms, key=lambda x: x.id or 0):
-        groups.setdefault(_accom_kind(r), []).append(r)
-    return groups
-
-
-def room_types_reply_from_hotels(hotels, scope: dict, arabic: bool) -> str:
-    """Pure function: builds the answer from hotel objects (easy to test)."""
-    hotels = list(hotels)
-    if scope.get("hotels"):
-        hotels = [h for h in hotels if h.name in scope["hotels"]]
-    elif scope.get("cities"):
-        hotels = [h for h in hotels if h.city and h.city.name_en in scope["cities"]]
-    else:
-        names = "\n".join(f"- {HOTEL_AR.get(h.name, h.name) if arabic else h.name}" for h in hotels)
-        return (("تحب تعرف أنواع الغرف في أنهي فرع؟\n" + names) if arabic
-                else ("Which hotel would you like the room types for?\n" + names))
-    hotels = [h for h in hotels if any(r.is_active for r in h.room_types)]
-    if not hotels:
-        return ("مفيش أنواع غرف مسجلة للفرع ده." if arabic else "I could not find room types for this hotel.")
-
-    if len(hotels) > 1:  # several hotels in the city: short summary, ask which one
-        lines = ["في أكتر من فرع. عدد أنواع الغرف في كل فرع:" if arabic
-                 else "There is more than one hotel. Number of room types in each:"]
-        for h in hotels:
-            n = len([r for r in h.room_types if r.is_active])
-            title = HOTEL_AR.get(h.name, h.name) if arabic else h.name
-            lines.append(f"- {title}: {n} نوع" if arabic else f"- {title}: {n} types")
-        lines.append("قولي أي فرع وأعرض لك كل الأنواع." if arabic else "Tell me which hotel and I will list all the types.")
-        return "\n".join(lines)
-
-    h = hotels[0]
-    rooms = [r for r in h.room_types if r.is_active]
-    groups = _group_rooms(rooms)
-    title = HOTEL_AR.get(h.name, h.name) if arabic else h.name
-    out = [(f"{title} فيه {len(rooms)} نوع غرف:" if arabic else f"{title} has {len(rooms)} room types:")]
-    for kind in ACCOM_ORDER:
-        items = groups.get(kind)
-        if not items:
-            continue
-        out.append("")
-        out.append((ACCOM_TITLE_AR[kind] if arabic else ACCOM_TITLE_EN[kind]) + f" ({len(items)}):")
-        for r in items:
-            view = r.view_type or ""
-            if arabic:
-                out.append(f"- {r.name}: {_short_bed_ar(r.bed_type)}، إطلالة {VIEW_SHORT_AR.get(view, view)}")
-            else:
-                out.append(f"- {r.name}: {_short_bed_en(r.bed_type)}, {view.lower()}")
-    out.append("")
-    out.append("تحب أفصّل لك نوع معين أو أقولك الأسعار؟" if arabic
-               else "Would you like details or prices for any of these?")
-    return "\n".join(out)
-
-
-def structured_room_types_reply(message: str, history: list[dict] | None) -> str | None:
-    from app.database.session import SessionLocal
-
-    m = norm(message)
-    if not ROOM_LIST_Q.search(m):
-        return None
-    if PURE_PRICE.search(m) or BOOKING_WORDS.search(m) or OTHER_TOPIC.search(m):
-        return None
-    view_set, _ = _view_filter(m)
-    if view_set or _bed_filter(m):
-        return None  # filtered questions use the filtered room/price answer
-    scope = _scope_from_history(message, history)
-    db = SessionLocal()
-    try:
-        hotels = db.execute(
-            select(HotelProperty).where(HotelProperty.is_active.is_(True)).order_by(HotelProperty.id)
-        ).scalars().all()
-        return room_types_reply_from_hotels(hotels, scope, is_arabic(message))
-    finally:
-        db.close()
-
-
-# ------------------------- 5d) exact branch comparison / best branch answers
-# "What is the difference", "compare the branches" and "which branch is best" are
-# answered from the database only (cleanliness score, services, views, size, price).
-COMPARE_Q = re.compile(r"الفرق|فرق|فروقات|قارن|مقارن|يختلف|اختلاف|compare|comparison|difference|differ|\bvs\b|versus")
-BEST_Q = re.compile(r"احسن|افضل|انسب|انظف|ارشح|رشحلي|ترشح|best|top\b|recommend|cleanest|nicest|better")
-BRANCH_WORDS = re.compile(r"فرع|فروع|فندق|فنادق|منتجع|ريزورت|مكان|hotel|hotels|branch|branches|resort|property|properties|place")
-BRANCH_PLURAL = re.compile(r"فروع|الفروع|فنادق|branches|hotels|بينهم|between them|each other")
-ROOM_ONLY_Q = re.compile(r"غرف|غرفه|اوض|جناح|سويت|room|suite|villa|فيلا|سرير|bed")
-CLEAN_Q = re.compile(r"نظاف|نضاف|انظف|clean|hygien")
-
-SERVICE_SHORT_AR = {
-    "SWIMMING_POOL": "مسابح", "KIDS_POOL": "مسبح أطفال", "PRIVATE_BEACH": "شاطئ", "BEACH_CLUB": "بيتش كلوب",
-    "SPA": "سبا", "GYM": "جيم", "KIDS_CLUB": "نادي أطفال", "WATER_SPORTS": "رياضات مائية",
-    "AQUA_PARK": "أكوا بارك", "RESTAURANT": "مطاعم", "WIFI_HOTEL": "واي فاي", "AIRPORT_TRANSFER": "توصيل مطار",
-}
-SERVICE_SHORT_EN = {
-    "SWIMMING_POOL": "pools", "KIDS_POOL": "kids pool", "PRIVATE_BEACH": "beach", "BEACH_CLUB": "beach club",
-    "SPA": "spa", "GYM": "gym", "KIDS_CLUB": "kids club", "WATER_SPORTS": "water sports",
-    "AQUA_PARK": "aqua park", "RESTAURANT": "restaurants", "WIFI_HOTEL": "wifi", "AIRPORT_TRANSFER": "airport transfer",
-}
-SAMPLE_NOTE_AR = "الأرقام دي بيانات تجريبية للمشروع ومش رسمية."
-SAMPLE_NOTE_EN = "These figures are sample project data, not official."
-
-
-def _hotel_metrics(h) -> dict:
-    rooms = [r for r in h.room_types if r.is_active]
-    clean = None
-    for pol in h.policies:
-        if pol.is_active and pol.policy_type == "CLEANLINESS":
-            sc = (pol.conditions or {}).get("cleanliness_score")
-            if sc is not None:
-                clean = float(sc)
-    areas = [float(r.room_size_sqm) for r in rooms if r.room_size_sqm]
-    prices = [float(r.base_price) for r in rooms if r.base_price]
-    views: dict[str, int] = {}
-    for r in rooms:
-        v = r.view_type or "Resort View"
-        views[v] = views.get(v, 0) + 1
-    sea = sum(1 for r in rooms if (r.view_type or "") in SEA_VIEWS)
-    garden = sum(1 for r in rooms if (r.view_type or "") in GARDEN_VIEWS)
-    pool = sum(1 for r in rooms if (r.view_type or "") in POOL_VIEWS)
-    codes = [l.facility.code for l in h.facility_links if l.is_available and l.facility]
-    stars = h.profile.star_rating if h.profile else None
-    return {
-        "hotel": h, "name": h.name, "city_en": h.city.name_en if h.city else "", "city_ar": h.city.name if h.city else "",
-        "clean": clean, "rooms": len(rooms), "area_min": min(areas) if areas else None,
-        "area_max": max(areas) if areas else None, "price_min": min(prices) if prices else None,
-        "price_max": max(prices) if prices else None, "sea": sea, "garden": garden, "pool": pool,
-        "services": codes, "n_services": len(set(codes)), "stars": stars,
-    }
-
-
-def _ar_name(h) -> str:
-    return HOTEL_AR.get(h.name, h.name)
-
-
-def _metric_lines(x: dict, arabic: bool, with_services: bool) -> list[str]:
-    out = []
-    if arabic:
-        out.append(f"النظافة: {x['clean']:g} من 10" if x["clean"] is not None else "النظافة: مش مسجلة")
-        a = (f"، المساحة من {x['area_min']:g} لـ {x['area_max']:g} م²" if x["area_min"] else "")
-        out.append(f"الغرف: {x['rooms']} نوع{a}")
-        views = []
-        if x["sea"]:
-            views.append(f"بحر ({x['sea']})")
-        if x["garden"]:
-            views.append(f"حديقة ({x['garden']})")
-        if x["pool"]:
-            views.append(f"مسبح ({x['pool']})")
-        out.append("الإطلالات: " + ("، ".join(views) if views else "مش مسجلة"))
-        if x["price_min"]:
-            out.append(f"الأسعار: من {x['price_min']:,.0f} لـ {x['price_max']:,.0f} جنيه في الليلة")
-        out.append(f"عدد الخدمات: {x['n_services']}")
-        if with_services:
-            names = [SERVICE_SHORT_AR[c] for c in dict.fromkeys(x["services"]) if c in SERVICE_SHORT_AR]
-            if names:
-                out.append("أهم الخدمات: " + "، ".join(names[:8]))
-    else:
-        out.append(f"Cleanliness: {x['clean']:g} out of 10" if x["clean"] is not None else "Cleanliness: not recorded")
-        a = (f", size {x['area_min']:g} to {x['area_max']:g} sqm" if x["area_min"] else "")
-        out.append(f"Rooms: {x['rooms']} types{a}")
-        views = []
-        if x["sea"]:
-            views.append(f"sea ({x['sea']})")
-        if x["garden"]:
-            views.append(f"garden ({x['garden']})")
-        if x["pool"]:
-            views.append(f"pool ({x['pool']})")
-        out.append("Views: " + (", ".join(views) if views else "not recorded"))
-        if x["price_min"]:
-            out.append(f"Prices: {x['price_min']:,.0f} to {x['price_max']:,.0f} EGP per night")
-        out.append(f"Number of services: {x['n_services']}")
-        if with_services:
-            names = [SERVICE_SHORT_EN[c] for c in dict.fromkeys(x["services"]) if c in SERVICE_SHORT_EN]
-            if names:
-                out.append("Main services: " + ", ".join(names[:8]))
-    return out
-
-
-def _select_hotels(hotels, scope: dict):
-    hotels = list(hotels)
-    if "extra_hotels" in scope:
-        extra = scope["extra_hotels"] or set()
-        return [h for h in hotels if (h.city and h.city.name_en in (scope.get("cities") or set())) or h.name in extra]
-    if scope.get("hotels"):
-        return [h for h in hotels if h.name in scope["hotels"]]
-    if scope.get("cities"):
-        extra = scope.get("extra_hotels") or set()
-        return [h for h in hotels if (h.city and h.city.name_en in scope["cities"]) or h.name in extra]
-    return hotels
-
-
-def branch_comparison_from_hotels(hotels, scope: dict, arabic: bool) -> str:
-    sel = _select_hotels(hotels, scope)
-    if len(sel) < 2:
-        sel = list(hotels)  # one hotel (or none) named: compare all branches
-    ms = [_hotel_metrics(h) for h in sel]
-    few = len(ms) <= 3
-    out = [("الفرق بين الفروع حسب البيانات المسجلة:" if arabic else "Branch comparison from the recorded data:")]
-    for x in ms:
-        out.append("")
-        city = x["city_ar"] if arabic else x["city_en"]
-        out.append(f"{_ar_name(x['hotel']) if arabic else x['name']} ({city})")
-        out.extend("- " + l for l in _metric_lines(x, arabic, few))
-    out.append("")
-    out.append(SAMPLE_NOTE_AR if arabic else SAMPLE_NOTE_EN)
-    out.append("تحب أقارن لك فرعين بالتحديد أو أقولك الأحسن؟" if arabic
-               else "Want me to compare two specific branches or tell you the best one?")
-    return "\n".join(out)
-
-
-def best_branch_from_hotels(hotels, scope: dict, arabic: bool, cleanliness_only: bool = False) -> str:
-    sel = _select_hotels(hotels, scope)
-    if not sel:
-        sel = list(hotels)
-    ms = [_hotel_metrics(h) for h in sel]
-    max_sv = max((x["n_services"] for x in ms), default=0) or 1
-    for x in ms:
-        c = (x["clean"] or 0) / 10
-        sea = (x["sea"] / x["rooms"]) if x["rooms"] else 0
-        sv = x["n_services"] / max_sv
-        x["score"] = c if cleanliness_only else (c + sea + sv) / 3
-    ms.sort(key=lambda x: (-x["score"], x["name"]))
-    top = ms[0]
-    nm = (lambda x: _ar_name(x["hotel"]) if arabic else x["name"])
-    out = []
-    if arabic:
-        out.append(("أنظف فرع حسب درجة النظافة المسجلة: " if cleanliness_only else "أحسن فرع حسب النظافة والإطلالات والخدمات: ") + nm(top))
-    else:
-        out.append(("Cleanest branch by recorded cleanliness score: " if cleanliness_only else "Best branch by cleanliness, views and services: ") + nm(top))
-    out.append("")
-    for i, x in enumerate(ms, 1):
-        if arabic:
-            cl = f"{x['clean']:g}/10" if x["clean"] is not None else "مش مسجلة"
-            if cleanliness_only:
-                out.append(f"{i}) {nm(x)}: النظافة {cl}")
-            else:
-                out.append(f"{i}) {nm(x)}\n   النظافة {cl}، بحر في {x['sea']} من {x['rooms']} نوع، {x['n_services']} خدمة")
-        else:
-            cl = f"{x['clean']:g}/10" if x["clean"] is not None else "n/a"
-            if cleanliness_only:
-                out.append(f"{i}) {nm(x)}: cleanliness {cl}")
-            else:
-                out.append(f"{i}) {nm(x)}\n   Cleanliness {cl}, sea view in {x['sea']} of {x['rooms']} types, {x['n_services']} services")
-    out.append("")
-    out.append(SAMPLE_NOTE_AR if arabic else SAMPLE_NOTE_EN)
-    if not cleanliness_only:
-        out.append("الترتيب بيجمع النظافة ونسبة الغرف ع البحر وعدد الخدمات بوزن متساوي." if arabic
-                   else "The ranking weighs cleanliness, share of sea-view rooms and number of services equally.")
-    out.append("قوليلي لو أولويتك حاجة معينة (نظافة، بحر، أطفال) وأرتبهم على أساسها." if arabic
-               else "Tell me if one thing matters most (cleanliness, sea, kids) and I will rank on that.")
-    return "\n".join(out)
-
-
-def room_comparison_from_rooms(rooms, arabic: bool) -> str:
-    out = [("المقارنة بين الغرف دي:" if arabic else "Comparing these rooms:")]
-    for r in rooms:
-        view = r.view_type or ""
-        out.append("")
-        out.append(r.name)
-        if arabic:
-            out.append(f"- السرير: {_bed_text(r.bed_type, True)}")
-            out.append(f"- الإطلالة: {VIEW_SHORT_AR.get(view, view)}")
-            if r.room_size_sqm:
-                out.append(f"- المساحة: {float(r.room_size_sqm):g} م²")
-            out.append(f"- السعة: {r.max_adults} كبار، {r.max_children} أطفال")
-            if r.base_price:
-                out.append(f"- السعر: {r.base_price:,.0f} جنيه في الليلة")
-        else:
-            out.append(f"- Bed: {_bed_text(r.bed_type, False)}")
-            out.append(f"- View: {view}")
-            if r.room_size_sqm:
-                out.append(f"- Size: {float(r.room_size_sqm):g} sqm")
-            out.append(f"- Capacity: {r.max_adults} adults, {r.max_children} children")
-            if r.base_price:
-                out.append(f"- Price: {r.base_price:,.0f} EGP per night")
-    out.append("")
-    out.append("الأسعار تجريبية استرشادية ومش رسمية." if arabic else "Prices are indicative samples, not official.")
-    return "\n".join(out)
-
-
-def _last_assistant_text(history) -> str:
-    for item in reversed(history or []):
-        if item.get("sender_type") != "CUSTOMER":
-            return item.get("content") or ""
-    return ""
-
-
-def structured_compare_best_reply(message: str, history: list[dict] | None) -> str | None:
-    from app.database.session import SessionLocal
-
-    m = norm(message)
-    if PURE_PRICE.search(m) or BOOKING_WORDS.search(m):
-        return None
-    arabic = is_arabic(message)
-    is_cmp = bool(COMPARE_Q.search(m))
-    is_best = bool(BEST_Q.search(m)) and bool(BRANCH_WORDS.search(m) or CLEAN_Q.search(m))
-    if not (is_cmp or is_best):
-        return None
-    if is_best and not is_cmp and re.search(r"غرف|اوض|room|suite|جناح|سويت", m) and not CLEAN_Q.search(m):
-        return None  # "best room" is a different question
-    if is_best and not is_cmp and _view_filter(m)[0]:
-        return None
-    direct = detect_scope(message)
-    named = set(direct["hotels"] or set())
-    for alias, name in HOTEL_ALIASES:
-        if alias in m:
-            named.add(name)
-    cities_found: set = set()
-    for alias, cs in CITY_ALIASES:
-        if re.search(r"(?<![a-z\u0600-\u06ff])(?:ال|وال|بال|لل|ل|ب|و)?" + re.escape(alias), m):
-            cities_found |= set(cs)
-    if is_cmp and (named or cities_found):
-        scope = {"hotels": None, "cities": cities_found, "extra_hotels": named}
-    elif is_cmp and BRANCH_PLURAL.search(m):
-        scope = direct
-    else:
-        scope = _scope_from_history(message, history)
-    db = SessionLocal()
-    try:
-        hotels = db.execute(
-            select(HotelProperty).where(HotelProperty.is_active.is_(True)).order_by(HotelProperty.id)
-        ).scalars().all()
-        if is_cmp:
-            qh = _select_hotels(hotels, scope) if (named or cities_found) else _select_hotels(hotels, _scope_from_history(message, history))
-            asked_by_hotel = []
-            for h in qh:
-                found = [r for r in h.room_types if r.is_active and (norm(r.name) in m or (r.name_ar and norm(r.name_ar) in m))]
-                names = [norm(r.name) for r in found]
-                found = [r for r in found if not any(n != norm(r.name) and norm(r.name) in n for n in names)]
-                if len(found) >= 2:
-                    asked_by_hotel.append((h, found))
-            if len(asked_by_hotel) == 1:
-                return room_comparison_from_rooms(asked_by_hotel[0][1][:6], arabic)
-            if len(asked_by_hotel) > 1:
-                lst = "\n".join("- " + (_ar_name(h) if arabic else h.name) for h, _ in asked_by_hotel)
-                return (("الغرف دي موجودة في أكتر من فرع. تحبي أقارنهم في أنهي فرع؟\n" + lst) if arabic
-                        else ("These rooms exist in more than one hotel. Which hotel should I compare them in?\n" + lst))
-            branch_asked = bool(re.search(r"فرع|فروع|فندق|فنادق|hotel|branch", m))
-            if not branch_asked:
-                # "what is the difference between them" right after a room list: compare those rooms
-                last = _last_assistant_text(history)
-                lm = norm(last)
-                if re.search(r"السرير:|bed:", lm):
-                    best_list: list = []
-                    for h in _select_hotels(hotels, scope):
-                        found = [r for r in h.room_types if r.is_active and norm(r.name) in lm]
-                        names = [norm(r.name) for r in found]
-                        found = [r for r in found if not any(n != norm(r.name) and norm(r.name) in n for n in names)]
-                        if len(found) > len(best_list):
-                            best_list = found
-                    if 2 <= len(best_list) <= 8:
-                        return room_comparison_from_rooms(best_list, arabic)
-                elif ROOM_ONLY_Q.search(m):
-                    return None  # old exact room-comparison flow
-            return branch_comparison_from_hotels(hotels, scope, arabic)
-        return best_branch_from_hotels(hotels, scope, arabic, cleanliness_only=bool(CLEAN_Q.search(m)))
-    finally:
-        db.close()
-
-
-# ----------------------- 5e) exact services / cleanliness answers (no model)
-SERVICES_Q = re.compile(r"خدمات|مرافق|services|facilities|facility|amenit|ايه المتوفر|متوفر عندكم|what do you offer")
-FACILITY_ASK = [
-    (r"سبا|\bspa\b", "SPA"), (r"جيم|نادي رياضي|\bgym\b|fitness", "GYM"),
-    (r"مسبح|\bpools?\b|swimming", "SWIMMING_POOL"), (r"شاطي|\bbeach\b", "PRIVATE_BEACH"),
-    (r"نادي اطفال|كيدز|kids club|اطفال", "KIDS_CLUB"), (r"واي فاي|وايفاي|wifi|wi-fi|internet|انترنت", "WIFI_HOTEL"),
-    (r"مطار|airport", "AIRPORT_TRANSFER"), (r"جراج|ركن|باركينج|parking", "PARKING"),
-    (r"رياضات مائيه|water ?sports|غطس|diving", "WATER_SPORTS"),
-]
-
-
-def _fac_name(code: str, fac, arabic: bool) -> str:
-    if arabic:
-        return FACILITY_AR.get(code) or getattr(fac, "name", code)
-    return getattr(fac, "name", None) or code
-
-
-def services_reply_from_hotels(hotels, scope: dict, arabic: bool, message: str) -> str:
-    m = norm(message)
-    sel = _select_hotels(hotels, scope)
-    no_scope = not (scope.get("hotels") or scope.get("cities") or scope.get("extra_hotels"))
-    asked = [code for pat, code in FACILITY_ASK if re.search(pat, m)]
-    if no_scope and not asked:
-        names = "\n".join(f"- {_ar_name(h) if arabic else h.name}" for h in hotels)
-        return (("تحب تعرف الخدمات في أنهي فرع؟\n" + names) if arabic else ("Which hotel would you like the services for?\n" + names))
-    out = []
-    if asked:
-        code = asked[0]
-        label = FACILITY_AR.get(code, code) if arabic else code.replace("_", " ").title()
-        have, miss = [], []
-        for h in sel:
-            ok = any(l.is_available and l.facility and l.facility.code == code for l in h.facility_links)
-            (have if ok else miss).append(h)
-        nm = (lambda h: _ar_name(h) if arabic else h.name)
-        if arabic:
-            out.append(f"{label}:")
-            if have:
-                out.append("متوفر في:")
-                out.extend("- " + nm(h) for h in have)
-            if miss:
-                out.append("مش مسجل في:")
-                out.extend("- " + nm(h) for h in miss)
-        else:
-            out.append(f"{label}:")
-            if have:
-                out.append("Available at:")
-                out.extend("- " + nm(h) for h in have)
-            if miss:
-                out.append("Not listed at:")
-                out.extend("- " + nm(h) for h in miss)
-        return "\n".join(out)
-    if len(sel) > 3:
-        sel_names = "\n".join(f"- {_ar_name(h) if arabic else h.name}" for h in sel)
-        return (("في أكتر من فرع. قولي أي فرع تحبي تعرفي خدماته:\n" + sel_names) if arabic
-                else ("There are several hotels. Tell me which one you want the services for:\n" + sel_names))
-    for h in sel:
-        seen, names = set(), []
-        for l in h.facility_links:
-            if l.is_available and l.facility and l.facility.code not in seen:
-                seen.add(l.facility.code)
-                names.append(_fac_name(l.facility.code, l.facility, arabic))
-        out.append((f"خدمات {_ar_name(h)}:" if arabic else f"Services at {h.name}:"))
-        out.extend("- " + n for n in names)
-        out.append("")
-    out.append("تحب تفاصيل خدمة معينة؟" if arabic else "Want details about a specific service?")
-    return "\n".join(out)
-
-
-def cleanliness_reply_from_hotels(hotels, scope: dict, arabic: bool) -> str:
-    sel = _select_hotels(hotels, scope)
-    out = [("النظافة حسب الدرجات المسجلة (من 10):" if arabic else "Cleanliness scores (out of 10):")]
-    ms = sorted((_hotel_metrics(h) for h in sel), key=lambda x: (-(x["clean"] or 0), x["name"]))
-    for x in ms:
-        n = _ar_name(x["hotel"]) if arabic else x["name"]
-        sc = f"{x['clean']:g}" if x["clean"] is not None else ("مش مسجلة" if arabic else "not recorded")
-        out.append(f"- {n}: {sc}")
-    if len(ms) == 1:
-        for pol in ms[0]["hotel"].policies:
-            if pol.is_active and pol.policy_type == "CLEANLINESS" and pol.description:
-                out.append("")
-                out.append(pol.description)
-    out.append("")
-    out.append(SAMPLE_NOTE_AR if arabic else SAMPLE_NOTE_EN)
-    return "\n".join(out)
-
-
-def structured_services_clean_reply(message: str, history: list[dict] | None) -> str | None:
-    from app.database.session import SessionLocal
-
-    m = norm(message)
-    if PURE_PRICE.search(m) or BOOKING_WORDS.search(m) or COMPARE_Q.search(m) or BEST_Q.search(m):
-        return None
-    is_clean = bool(CLEAN_Q.search(m))
-    is_serv = bool(SERVICES_Q.search(m))
-    asked_fac = any(re.search(p, m) for p, _ in FACILITY_ASK)
-    if asked_fac and not is_serv:
-        # "is there a spa?" style question; skip view/room filters ("pool view", "sea view room")
-        if re.search(r"اطلاله|view|غرف|room|suite|جناح", m) or not re.search(r"فيه|عندكم|متوفر|هل|يوجد|\bhave\b|\bis there\b|\bdo you\b|available|موجود", m):
-            asked_fac = False
-    if not (is_clean or is_serv or asked_fac):
-        return None
-    arabic = is_arabic(message)
-    scope = _scope_from_history(message, history)
-    db = SessionLocal()
-    try:
-        hotels = db.execute(
-            select(HotelProperty).where(HotelProperty.is_active.is_(True)).order_by(HotelProperty.id)
-        ).scalars().all()
-        if is_clean:
-            return cleanliness_reply_from_hotels(hotels, scope, arabic)
-        return services_reply_from_hotels(hotels, scope, arabic, message)
-    finally:
-        db.close()
-
-
-# ------------------------------------------- 7b) output safety filter
-ALLOWED_LATIN = {"egp", "wifi", "spa", "vip", "sqm", "gym", "ok", "aqua", "park", "kids", "club", "sea", "view", "king", "twin"}
-
-
-def clean_reply_text(text: str) -> str:
-    text = re.sub(r"\*+", "", text or "")
-    text = re.sub(r"(?m)^\s*#{1,6}\s*", "", text)
-    text = re.sub(r"(?m)^\s*[•·]\s*", "- ", text)
-    return text.strip()
-
-
-def reply_is_safe(reply: str, context: str, message: str) -> bool:
-    """False when the model wrote another script (Russian, Chinese, ...) or a made-up Latin word."""
-    if not reply or not reply.strip():
-        return False
-    for ch in reply:
-        o = ord(ch)
-        if (0x0400 <= o <= 0x052F) or (0x3040 <= o <= 0x30FF) or (0x3400 <= o <= 0x9FFF) or (0xAC00 <= o <= 0xD7AF) \
-                or (0x0E00 <= o <= 0x0E7F) or (0x0900 <= o <= 0x097F) or (0x0590 <= o <= 0x05FF):
-            return False
-    if is_arabic(message):
-        known = set(re.findall(r"[a-z]{3,}", norm(context + " " + message)))
-        for w in re.findall(r"[A-Za-z]{3,}", reply):
-            lw = norm(w)
-            if lw not in known and lw not in ALLOWED_LATIN:
-                return False
-    return True
-
-
-def exact_fallback_reply(message: str, history: list[dict] | None) -> str | None:
-    """Used when the model answer is rejected: a plain exact answer from the database."""
-    from app.database.session import SessionLocal
-
-    arabic = is_arabic(message)
-    scope = _scope_from_history(message, history)
-    db = SessionLocal()
-    try:
-        hotels = db.execute(
-            select(HotelProperty).where(HotelProperty.is_active.is_(True)).order_by(HotelProperty.id)
-        ).scalars().all()
-        return branch_comparison_from_hotels(hotels, scope, arabic)
-    finally:
-        db.close()
-
-
-# ---------------- الأرخص (ضيفي الدالة دي في app/services/rag_service.py)
-CHEAP_Q = re.compile(
-    r"ارخص|اقل سعر|اقل ثمن|اقل تكلف|اقل ميزاني|الاقل سعر|اوفر|بسعر قليل|سعر قليل|رخيص|بلاش|اقل حاج|"
-    r"cheap|lowest|least expensive|minimum|budget|affordable|economical")
-PRICEY_Q = re.compile(
-    r"اغلي|اغلا|غلي|غالي|غلا|اعلي سعر|اعلا سعر|اعلى سعر|اكتر سعر|اكبر سعر|اعلي ثمن|اغلي حاج|فخم|luxur|"
-    r"most expensive|priciest|highest|expensive|top price|premium price")
-
-
-def structured_cheapest_reply(message: str, history: list[dict] | None) -> str | None:
-    m = norm(message)
-    pricey = bool(PRICEY_Q.search(m))
-    if not (pricey or CHEAP_Q.search(m)) or BOOKING_WORDS.search(m):
-        return None
-    return extreme_price_reply(message, pricey)
-
-
-async def llm_price_intent(message: str, history: list[dict] | None) -> str | None:
-    """The model only UNDERSTANDS the question: returns 'min', 'max' or None. It never writes the answer."""
-    import asyncio
-    prompt = (
-        "Classify the customer's hotel message. Reply with ONE word only.\n"
-        "min = asks for the cheapest / lowest price / best value / least costly room (any wording or dialect)\n"
-        "max = asks for the most expensive / highest price / most luxurious room\n"
-        "none = anything else\n\n"
-        f"Message: {message}\nAnswer:"
-    )
-    try:
-        out = await asyncio.wait_for(
-            generate_response(prompt, system_message="You are a strict classifier. Output exactly one word: min, max or none."),
-            timeout=10,
-        )
-    except Exception:
-        logger.warning("price_intent_failed")
-        return None
-    w = (out or "").strip().lower()
-    w = re.sub(r"[^a-z]", " ", w).split()
-    w = w[0] if w else ""
-    return w if w in ("min", "max") else None
-
-
-def extreme_price_reply(message: str, pricey: bool) -> str | None:
-    from app.database.session import SessionLocal
-
-    m = norm(message)
-    pick = max if pricey else min
-    arabic = is_arabic(message)
-    view_set, _ = _view_filter(m)
-    bed = _bed_filter(m)
-    scope = detect_scope(message)  # الأرخص بيعتمد على الرسالة نفسها، مش على الكلام القديم
-    db = SessionLocal()
-    try:
-        hotels = db.execute(
-            select(HotelProperty).where(HotelProperty.is_active.is_(True)).order_by(HotelProperty.id)
-        ).scalars().all()
-        if scope["hotels"]:
-            hotels = [h for h in hotels if h.name in scope["hotels"]]
-        elif scope["cities"]:
-            hotels = [h for h in hotels if h.city and h.city.name_en in scope["cities"]]
-        best_per_hotel = []
-        for h in hotels:
-            rooms = [r for r in h.room_types if r.is_active and r.base_price]
-            if view_set:
-                rooms = [r for r in rooms if (r.view_type or "") in view_set]
-            if bed:
-                rooms = [r for r in rooms if _room_matches_bed(r, bed)]
-            if rooms:
-                best_per_hotel.append((pick(rooms, key=lambda r: r.base_price), h))
-        if not best_per_hotel:
-            return ("مفيش غرف مسجلة بالمواصفات دي." if arabic else "I could not find matching rooms.")
-        best_per_hotel.sort(key=lambda x: x[0].base_price, reverse=pricey)
-        r0, h0 = best_per_hotel[0]
-        def line(r, h):
-            title = HOTEL_AR.get(h.name, h.name) if arabic else h.name
-            if arabic:
-                return f"{title}: {r.name} ({_bed_text(r.bed_type, True)}، {VIEW_SHORT_AR.get(r.view_type or '', r.view_type or '')}) بسعر {r.base_price:,.0f} جنيه في الليلة"
-            return f"{title}: {r.name} ({_bed_text(r.bed_type, False)}, {r.view_type or ''}) at {r.base_price:,.0f} EGP per night"
-        if arabic:
-            out = ("أغلى غرفة عندنا:\n" if pricey else "أرخص غرفة عندنا:\n") + line(r0, h0)
-            if len(best_per_hotel) > 1:
-                out += ("\n\nأغلى غرفة في باقي الفروع:\n" if pricey else "\n\nأرخص غرفة في باقي الفروع:\n") + "\n".join(line(r, h) for r, h in best_per_hotel[1:])
-            out += "\n\nالأسعار تقريبية للتجربة (مش رسمية)."
-        else:
-            out = ("Most expensive room:\n" if pricey else "Cheapest room:\n") + line(r0, h0)
-            if len(best_per_hotel) > 1:
-                out += ("\n\nMost expensive in the other hotels:\n" if pricey else "\n\nCheapest in the other hotels:\n") + "\n".join(line(r, h) for r, h in best_per_hotel[1:])
-            out += "\n\nPrices are indicative sample estimates, not official."
-        return out
-    finally:
-        db.close()
-
-
-# ---------------------------------------------- "best room / best branch": ask the criterion first
-try:
-    from app.database.hotel_data import AMENITY_AR, AMENITY_EN, HOTEL_EXTRA, ROOM_EXTRA
-except Exception:  # the extra data file is optional
-    AMENITY_AR, AMENITY_EN, HOTEL_EXTRA, ROOM_EXTRA = {}, {}, {}, {}
-
-BEST_ROOM_Q = re.compile(r"احسن|افضل|انسب|ارشح|رشحلي|ترشح|best|top\b|recommend|nicest|better")
-ROOM_ONLY = re.compile(r"غرف|اوض|جناح|سويت|room|suite|villa|فيلا")
-CRIT = [
-    ("clean", re.compile(r"نظاف|نضاف|انظف|clean|hygien")),
-    ("amen", re.compile(r"امكانيات|امكانيه|خدمات|مرافق|مميزات|تجهيز|amenit|facilit|service|feature|equipment")),
-    ("price", re.compile(r"سعر|اسعار|رخيص|ارخص|ميزاني|قيمه|value|price|cheap|budget")),
-    ("view", re.compile(r"اطلاله|view|بحر|sea")),
-    ("size", re.compile(r"مساح|كبير|واسع|size|big|spacious|large")),
-    ("family", re.compile(r"عائل|اطفال|عيله|family|kids|children")),
-    ("luxury", re.compile(r"فخام|فخم|luxur|vip|رفاهي")),
-]
-CLARIFY_AR = "تحبي الأفضل من حيث إيه؟ النضافة، الإمكانيات والخدمات، السعر، الإطلالة، المساحة، ولا مناسبة للعائلات؟"
-CLARIFY_EN = "Best in terms of what? Cleanliness, amenities, price, view, size, or family-friendliness?"
-CLARIFY_ROOM_TAG_AR, CLARIFY_BR_TAG_AR = "(للغرف)", "(للفروع)"
-CRIT_NAME_AR = {"clean": "النضافة", "amen": "الإمكانيات", "price": "السعر", "view": "الإطلالة",
-                "size": "المساحة", "family": "العائلات", "luxury": "الفخامة"}
-CRIT_NAME_EN = {"clean": "cleanliness", "amen": "amenities", "price": "price", "view": "view",
-                "size": "size", "family": "family-friendliness", "luxury": "luxury"}
-BR_KEY = {"clean": "cleanliness", "amen": "facilities", "price": "value", "view": "location",
-          "size": "facilities", "family": "family", "luxury": "service"}
-
-
-def _criterion(m: str):
-    for key, rx in CRIT:
-        if rx.search(m):
-            return key
-    return None
-
-
-def _amen_names(codes, arabic):
-    d = AMENITY_AR if arabic else AMENITY_EN
-    return [d.get(c, c) for c in codes]
-
-
-def best_clarify_reply(message: str, history: list[dict] | None) -> str | None:
-    """Handles 'best room' / 'best branch': asks for the criterion, then answers from the database."""
-    from app.database.session import SessionLocal
-
-    m = norm(message)
-    arabic = is_arabic(message)
-    if BOOKING_WORDS.search(m):
-        return None
-    last = _last_assistant_text(history)
-    crit = _criterion(m)
-    kind = None
-    if CLARIFY_AR in last or CLARIFY_EN in last:
-        # follow-up to our own question: the customer is answering the criterion
-        kind = "branch" if CLARIFY_BR_TAG_AR in last or "[branches]" in last else "room"
-        if not crit:
-            return None
-    else:
-        if COMPARE_Q.search(m) or not BEST_ROOM_Q.search(m):
-            return None
-        is_room = bool(ROOM_ONLY.search(m))
-        is_branch = bool(BRANCH_WORDS.search(m) or re.search(r"فرع|branch|hotel", m))
-        if not (is_room or is_branch):
-            return None
-        kind = "room" if is_room else "branch"
-        if not crit:
-            tag = (CLARIFY_BR_TAG_AR if kind == "branch" else CLARIFY_ROOM_TAG_AR)
-            return (CLARIFY_AR + "\n" + tag) if arabic else (CLARIFY_EN + "\n[" + ("branches" if kind == "branch" else "rooms") + "]")
-    scope = _scope_from_history(message, history)
-    db = SessionLocal()
-    try:
-        hotels = db.execute(
-            select(HotelProperty).where(HotelProperty.is_active.is_(True)).order_by(HotelProperty.id)
-        ).scalars().all()
-        sel = _select_hotels(hotels, scope)
-        if not sel:
-            sel = hotels
-        cname = (CRIT_NAME_AR if arabic else CRIT_NAME_EN)[crit]
-        note = SAMPLE_NOTE_AR if arabic else SAMPLE_NOTE_EN
-        if kind == "branch":
-            key = BR_KEY[crit]
-            rows = []
-            for h in sel:
-                sc = (HOTEL_EXTRA.get(h.name) or {}).get("ratings", {}).get(key)
-                if key == "cleanliness" and sc is None:
-                    sc = _hotel_metrics(h)["clean"]
-                if sc is not None:
-                    rows.append((float(sc), h))
-            if not rows:
-                return "مفيش بيانات مسجلة للمعيار ده." if arabic else "No recorded data for that criterion."
-            rows.sort(key=lambda x: -x[0])
-            lines = [f"{i}) {_ar_name(h) if arabic else h.name}: {sc}/10" for i, (sc, h) in enumerate(rows[:3], 1)]
-            head = f"أفضل الفروع من حيث {cname}:" if arabic else f"Best branches for {cname}:"
-            return head + "\n" + "\n".join(lines) + "\n\n" + note
-        # rooms
-        items = []
-        for h in sel:
-            for r in h.room_types:
-                if not r.is_active:
-                    continue
-                ex = ROOM_EXTRA.get((h.name, r.name), {})
-                am = ex.get("amenities", [])
-                rating = ex.get("room_rating")
-                if crit == "clean":
-                    hs = (HOTEL_EXTRA.get(h.name) or {}).get("ratings", {}).get("cleanliness") or _hotel_metrics(h)["clean"] or 0
-                    val = (float(hs), float(rating or 0))
-                    txt_ar = f"نضافة الفرع {hs}/10"
-                    txt_en = f"hotel cleanliness {hs}/10"
-                elif crit == "amen":
-                    val = (len(am), float(rating or 0))
-                    txt_ar = f"{len(am)} ميزة: " + "، ".join(_amen_names(am[:6], True))
-                    txt_en = f"{len(am)} features: " + ", ".join(_amen_names(am[:6], False))
-                elif crit == "price":
-                    if not r.base_price:
-                        continue
-                    val = (float(rating or 0) / float(r.base_price) * 1000, 0)
-                    txt_ar = f"{r.base_price:,.0f} جنيه في الليلة، تقييم الغرفة {rating}/10"
-                    txt_en = f"{r.base_price:,.0f} EGP per night, room rating {rating}/10"
-                elif crit == "view":
-                    vs = SEA_VIEWS if (r.view_type or "") in SEA_VIEWS else set()
-                    if not vs:
-                        continue
-                    val = (float(rating or 0), float(r.room_size_sqm or 0))
-                    txt_ar = f"إطلالة {VIEW_SHORT_AR.get(r.view_type or '', r.view_type or '')}، تقييم {rating}/10"
-                    txt_en = f"{r.view_type}, rating {rating}/10"
-                elif crit == "size":
-                    val = (float(r.room_size_sqm or 0), 0)
-                    txt_ar = f"{r.room_size_sqm:g} متر مربع" if r.room_size_sqm else "المساحة غير مسجلة"
-                    txt_en = f"{r.room_size_sqm:g} sqm" if r.room_size_sqm else "size not recorded"
-                elif crit == "family":
-                    val = ((r.max_adults or 0) + (r.max_children or 0), float(rating or 0))
-                    txt_ar = f"تتسع لـ {r.max_adults or 0} بالغين و{r.max_children or 0} أطفال"
-                    txt_en = f"sleeps {r.max_adults or 0} adults and {r.max_children or 0} children"
-                else:  # luxury
-                    val = (float(rating or 0), float(r.base_price or 0))
-                    txt_ar = f"تقييم الغرفة {rating}/10، " + (f"{r.base_price:,.0f} جنيه" if r.base_price else "")
-                    txt_en = f"room rating {rating}/10"
-                items.append((val, h, r, txt_ar, txt_en))
-        if not items:
-            return "مفيش غرف مسجلة بالمواصفات دي." if arabic else "No matching rooms recorded."
-        items.sort(key=lambda x: x[0], reverse=True)
-        lines = []
-        for i, (val, h, r, ta, te) in enumerate(items[:5], 1):
-            hn = _ar_name(h) if arabic else h.name
-            lines.append(f"{i}) {r.name} ({hn})\n   " + (ta if arabic else te))
-        head = f"أفضل الغرف من حيث {cname}:" if arabic else f"Best rooms for {cname}:"
-        return head + "\n\n" + "\n".join(lines) + "\n\n" + note
-    finally:
-        db.close()
-
-
-# -------------------------------------------------------------- 6) retrieve
-async def retrieve(query: str, current_hotel_id: int | None = None, k: int = RAG_TOP_K):
-    index = load_index()
-    if not index:
-        return [], 0.0, False
-    scope = detect_scope(query)
-    pool = []
-    for c in index:
-        if scope["hotels"]:
-            if c.get("hotel_name") not in scope["hotels"]:
-                continue
-        elif scope["cities"]:
-            if c.get("city_en") not in scope["cities"]:
-                continue
-        pool.append(c)
-    if not pool:
-        pool = index
-
-    q_tok = tokens(query)
-    try:
-        qv = _norm_vec(await embed_async(query))
-    except Exception:
-        logger.warning("rag_embedding_failed_using_keywords_only")
-        qv = None
-
-    m = norm(query)
-    boosts: dict[str, float] = {}
-    for pattern, kinds in KIND_HINTS:
-        if re.search(pattern, m):
-            for kind, b in kinds.items():
-                boosts[kind] = max(boosts.get(kind, 0), b)
-
-    scored = []
-    best_cos = 0.0
-    for c in pool:
-        cos = _cos(qv, c["vec"]) if (qv and c.get("vec")) else 0.0
-        best_cos = max(best_cos, cos)
-        lex = (len(q_tok & c["_tok"]) / len(q_tok)) if q_tok else 0.0
-        score = (cos if qv else 0.4 * lex) + 0.25 * lex + boosts.get(c["kind"], 0.0)
-        if current_hotel_id and c.get("hotel_id") == current_hotel_id and not (scope["hotels"] or scope["cities"]):
-            score += 0.03  # small bonus only, never a filter
-        scored.append((score, lex, c))
-    scored.sort(key=lambda x: x[0], reverse=True)
-    top, faq_count = [], 0
-    for item in scored:  # at most 2 FAQ chunks so they do not crowd out facts
-        if item[2]["kind"] == "faq":
-            if faq_count >= 2:
-                continue
-            faq_count += 1
-        top.append(item)
-        if len(top) >= k:
-            break
-    confident = (best_cos >= RAG_MIN_SCORE) if qv else (top[0][1] >= 0.34 if top else False)
-    return top, (best_cos if qv else (top[0][1] if top else 0.0)), confident
-
-
-# ------------------------------------------------------------- 7) answering
-SYSTEM = (
-    "You are the friendly guest assistant of a hotel group. Follow these rules:\n"
-    "1. Use ONLY the facts in CONTEXT. Never invent hotels, rooms, services, prices, scores or names.\n"
-    "2. Copy hotel and room names exactly as written in CONTEXT. In Arabic answers, use the Arabic name when CONTEXT gives one.\n"
-    "3. Answer in the language requested in LANGUAGE. For Arabic use simple, warm Egyptian Arabic. For English use simple, warm English.\n"
-    "4. Be short and natural, like a helpful person: give the answer first, then one helpful line if useful. Use a short list only for lists.\n"
-    "5. If CONTEXT does not contain the answer, say so kindly and offer what you can help with: branches, rooms, views, cleanliness, services, restaurants.\n"
-    "6. Do not say the words 'context' or 'sample'. Only if the customer asks whether the data is official, say it is sample data for a demo.\n"
-    "7. Write plain text only: no asterisks, no markdown, no bold. Put each fact on its own short line.\n"
-    "8. Never write Chinese or any other language than LANGUAGE (hotel names may stay in English)."
-)
-
-
-async def rag_answer(message: str, history: list[dict] | None = None, hotel_id: int | None = None) -> str | None:
-    """Return a reply, or None so the caller uses the old exact flow (prices, booking, offers)."""
-    try:
-        arabic = is_arabic(message)
-        talk = small_talk(message, arabic)
-        if talk:
-            return talk
-        best_r = best_clarify_reply(message, history)
-        if best_r:
-            return best_r
-        cheap = structured_cheapest_reply(message, history)
-        if cheap:
-            return cheap
-        nm = norm(message)
-        if (PRICE_WORDS.search(nm) or ROOM_WORDS.search(nm)) and not OTHER_TOPIC.search(nm) \
-                and not BEST_ROOM_Q.search(nm) and not COMPARE_Q.search(nm) and not BOOKING_WORDS.search(nm):
-            direction = await llm_price_intent(message, history)
-            if direction:
-                ans = extreme_price_reply(message, direction == "max")
-                if ans:
-                    return ans
-        cmp_reply = structured_compare_best_reply(message, history)
-        if cmp_reply:
-            return cmp_reply
-        sc_reply = structured_services_clean_reply(message, history)
-        if sc_reply:
-            return sc_reply
-        exact = structured_room_reply(message, history)
-        if exact:
-            return exact
-        types = structured_room_types_reply(message, history)
-        if types:
-            return types
-        if PRICE_WORDS.search(norm(message)):
-            return None  # booking/offers/dates: old exact flow
-
-        top, best, confident = await retrieve(message, hotel_id)
-        for s, lex, c in top:
-            logger.info("rag_hit score=%.3f kind=%s hotel=%s", s, c["kind"], c.get("hotel_name"))
-        if not top or not confident:
-            return None
-        context = "\n\n".join(f"[{i + 1}] {c['text']}" for i, (_, _, c) in enumerate(top))
-        recent = "\n".join(f"{m.get('sender_type')}: {m.get('content')}" for m in (history or [])[-4:])
-        prompt = (f"LANGUAGE: {'Arabic (Egyptian)' if arabic else 'English'}\n\nCONTEXT:\n{context}\n\n"
-                  f"RECENT CHAT:\n{recent}\n\nCUSTOMER MESSAGE: {message}")
-        reply = clean_reply_text(await generate_response(prompt, system_message=SYSTEM))
-        if not reply_is_safe(reply, context, message):
-            logger.warning("rag_reply_rejected_bad_script_or_word")
-            return exact_fallback_reply(message, history)
-        return reply
-    except Exception:
-        logger.exception("rag_failed_falling_back")
-        return None
+FACILITIES = {'PRIVATE_BEACH': {'name': 'Private Beach',
+                   'name_ar': 'شاطئ خاص',
+                   'category': 'Beach',
+                   'description': 'Resort beach area with loungers and seasonal beach service.'},
+ 'SWIMMING_POOL': {'name': 'Swimming Pools',
+                   'name_ar': 'مسابح',
+                   'category': 'Pool',
+                   'description': 'Outdoor leisure pools with family and relaxation zones.'},
+ 'RESTAURANT': {'name': 'Restaurants and Bars',
+                'name_ar': 'مطاعم وبارات',
+                'category': 'Dining',
+                'description': 'A selection of buffet, à la carte, and lounge venues.'},
+ 'SPA': {'name': 'Spa and Wellness Centre',
+         'name_ar': 'سبا',
+         'category': 'Wellness',
+         'description': 'Treatment rooms, relaxation areas, and selected wellness facilities.'},
+ 'GYM': {'name': 'Fitness Centre',
+         'name_ar': 'جيم',
+         'category': 'Fitness',
+         'description': 'Fitness equipment and exercise space for hotel guests.'},
+ 'KIDS_CLUB': {'name': "Kids' Club",
+               'name_ar': 'نادي أطفال',
+               'category': 'Family',
+               'description': 'Supervised activities for children during scheduled sessions.'},
+ 'WATER_SPORTS': {'name': 'Water Sports Centre',
+                  'name_ar': 'رياضات مائية',
+                  'category': 'Recreation',
+                  'description': 'Selected non-motorized and motorized water activities; charges may apply.'},
+ 'INDOOR_POOL': {'name': 'Indoor Swimming Pool',
+                 'name_ar': None,
+                 'category': None,
+                 'description': 'Indoor swimming pool facility.'},
+ 'CONFERENCE_FACILITIES': {'name': 'Conference Facilities',
+                           'name_ar': None,
+                           'category': None,
+                           'description': 'Meeting and conference facilities.'},
+ 'PARKING': {'name': 'Guest Parking',
+             'name_ar': 'ركن سيارات',
+             'category': 'Transport',
+             'description': 'Guest parking area subject to capacity and local arrangements.'},
+ 'KIDS_POOL': {'name': "Children's Pool",
+               'name_ar': 'مسبح أطفال',
+               'category': 'Pool',
+               'description': 'Shallow pool area for younger guests, with adult supervision required.'},
+ 'BEACH_CLUB': {'name': 'Beach Club',
+                'name_ar': 'بيتش كلوب',
+                'category': 'Beach',
+                'description': 'Beachside seating and refreshments during operating hours.'},
+ 'ENTERTAINMENT': {'name': 'Evening Entertainment',
+                   'name_ar': 'ترفيه ليلي',
+                   'category': 'Entertainment',
+                   'description': 'Scheduled music and entertainment activities.'},
+ 'AQUA_PARK': {'name': 'Water Park',
+               'name_ar': 'أكوا بارك',
+               'category': 'Recreation',
+               'description': 'Water slides and splash areas with posted height and supervision rules.'},
+ 'ROOM_SERVICE': {'name': 'In-Room Dining',
+                  'name_ar': 'خدمة غرف',
+                  'category': 'Dining',
+                  'description': 'In-room dining service during published operating hours.'},
+ 'CONCIERGE': {'name': 'Concierge Desk',
+               'name_ar': 'كونسيرج',
+               'category': 'Guest Service',
+               'description': 'Guest assistance for hotel services and local arrangements.'},
+ 'LAUNDRY': {'name': 'Laundry Service',
+             'name_ar': 'مغسلة',
+             'category': 'Guest Service',
+             'description': 'Laundry and pressing service; additional charges may apply.'},
+ 'AIRPORT_TRANSFER': {'name': 'Airport Transfers',
+                      'name_ar': 'توصيل من وإلى المطار',
+                      'category': 'Transport',
+                      'description': 'Pre-arranged airport transfers; subject to availability and charge.'},
+ 'MEETING_ROOMS': {'name': 'Meeting Rooms',
+                   'name_ar': 'قاعات اجتماعات',
+                   'category': 'Business',
+                   'description': 'Meeting spaces with configurable layouts and event support.'},
+ 'SHUTTLE': {'name': 'Resort Shuttle',
+             'name_ar': 'شاتل داخلي',
+             'category': 'Transport',
+             'description': 'Internal resort shuttle on selected routes and operating hours.'},
+ 'SPORTS_COURTS': {'name': 'Sports Courts',
+                   'name_ar': 'ملاعب',
+                   'category': 'Recreation',
+                   'description': 'Outdoor courts for scheduled recreational use.'},
+ 'LIBRARY_LOUNGE': {'name': 'Library Lounge',
+                    'name_ar': 'لاونج للقراءة',
+                    'category': 'Guest Service',
+                    'description': 'Quiet lounge space for reading and relaxation.'},
+ 'WIFI_HOTEL': {'name': 'Free Wi-Fi',
+                'name_ar': 'واي فاي مجاني',
+                'category': 'Connectivity',
+                'description': 'Free Wi-Fi in rooms and public areas.'},
+ 'HOUSEKEEPING': {'name': 'Daily Housekeeping',
+                  'name_ar': 'نظافة يومية للغرف',
+                  'category': 'Guest Service',
+                  'description': 'Daily room cleaning, fresh towels, and evening turndown on request.'},
+ 'MEDICAL': {'name': 'Doctor on Call',
+             'name_ar': 'دكتور تحت الطلب',
+             'category': 'Guest Service',
+             'description': 'Doctor on call and first-aid support, 24 hours.'},
+ 'SHOP': {'name': 'Gift Shop',
+          'name_ar': 'محل هدايا',
+          'category': 'Guest Service',
+          'description': 'Souvenirs, beachwear, and daily essentials.'},
+ 'BUSINESS_CENTER': {'name': 'Business Centre',
+                     'name_ar': 'بيزنس سنتر',
+                     'category': 'Business',
+                     'description': 'Printing, copying, and work space for guests.'},
+ 'BABYSITTING': {'name': 'Babysitting Service',
+                 'name_ar': 'رعاية أطفال',
+                 'category': 'Family',
+                 'description': 'Babysitting on request with advance booking; extra charge.'},
+ 'DIVING_CENTER': {'name': 'Diving and Snorkelling Centre',
+                   'name_ar': 'غطس وسنوركلينج',
+                   'category': 'Recreation',
+                   'description': 'Red Sea diving and snorkelling trips with instructors; extra charge.'}}
+HOTELS = [{'name': 'Rixos Montaza Alexandria',
+  'data_status': 'SAMPLE',
+  'cleanliness_score': 9.3,
+  'profile': {'description': 'A coastal city retreat set within landscaped historic gardens in Alexandria, '
+                             'with heritage-inspired public spaces, Mediterranean dining, beach access, and '
+                             'a choice of contemporary rooms and suites.',
+              'category': 'Luxury coastal city resort',
+              'star_rating': 5,
+              'highlights': ['Mediterranean setting',
+                             'Landscaped gardens',
+                             'Heritage-inspired architecture',
+                             'Beach access',
+                             'Cleanliness rating 9.3/10 (sample)',
+                             'Views: Beachfront, Garden View, Park View, Sea View'],
+              'check_in': '15:00',
+              'check_out': '12:00',
+              'reception_hours': '24-hour reception',
+              'accessibility': 'Step-free routes and selected accessible room features are listed; confirm '
+                               'arrangements with the hotel.',
+              'services_text': 'Services at Rixos Montaza Alexandria: Airport Transfers, Business Centre, '
+                               "Children's Pool, Concierge Desk, Daily Housekeeping, Doctor on Call, Evening "
+                               'Entertainment, Fitness Centre, Free Wi-Fi, Gift Shop, Guest Parking, In-Room '
+                               "Dining, Kids' Club, Laundry Service, Meeting Rooms, Private Beach, "
+                               'Restaurants and Bars, Spa and Wellness Centre, Swimming Pools. Cleanliness '
+                               'rating (sample): 9.3/10. 24-hour reception. Location: Montaza Palace '
+                               'Gardens, Alexandria. Best for couples, culture lovers, and short '
+                               'city-and-beach breaks. Room views available: Beachfront, Garden View, Park '
+                               'View, Sea View.',
+              'website': None},
+  'services': [{'code': 'PRIVATE_BEACH',
+                'description': 'Indicative private beach service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '08:00-20:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SWIMMING_POOL',
+                'description': 'Indicative swimming pools service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '08:00-20:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'RESTAURANT',
+                'description': 'Indicative restaurants and bars service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SPA',
+                'description': 'Indicative spa and wellness centre service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': True,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'GYM',
+                'description': 'Indicative fitness centre service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'KIDS_CLUB',
+                'description': None,
+                'location': None,
+                'hours': None,
+                'reservation_required': None,
+                'extra_charge': None,
+                'available': True},
+               {'code': 'PARKING',
+                'description': 'Indicative guest parking service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'KIDS_POOL',
+                'description': "Indicative children's pool service; operating arrangements vary seasonally.",
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '08:00-20:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'ROOM_SERVICE',
+                'description': 'Indicative in-room dining service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'CONCIERGE',
+                'description': 'Indicative concierge desk service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'LAUNDRY',
+                'description': 'Indicative laundry service service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'MEETING_ROOMS',
+                'description': 'Indicative meeting rooms service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': True,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'ENTERTAINMENT',
+                'description': 'Indicative evening entertainment service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'WIFI_HOTEL',
+                'description': 'Free Wi-Fi in rooms and public areas.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '24 hours'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'HOUSEKEEPING',
+                'description': 'Daily room cleaning, fresh towels, and evening turndown on request.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'MEDICAL',
+                'description': 'Doctor on call and first-aid support, 24 hours.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '24 hours'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SHOP',
+                'description': 'Souvenirs, beachwear, and daily essentials.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'BUSINESS_CENTER',
+                'description': 'Printing, copying, and work space for guests.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'AIRPORT_TRANSFER',
+                'description': 'Pre-arranged airport transfers; subject to availability and charge.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': True,
+                'available': True}],
+  'restaurants': [{'name': 'The Garden Table',
+                   'type': 'All-Day Dining',
+                   'cuisine': 'International and Egyptian',
+                   'description': 'The Garden Table is a all-day dining venue at Rixos Montaza Alexandria, '
+                                  'serving international and egyptian in a relaxed resort setting. Menu, '
+                                  'service times, and inclusion in meal plans should be confirmed with the '
+                                  'hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['BREAKFAST', 'DINNER'],
+                   'reservation_required': False,
+                   'extra_charge': False,
+                   'dress_code': 'Resort-smart attire'},
+                  {'name': 'Nariman Pavilion',
+                   'type': 'À La Carte',
+                   'cuisine': 'Levantine',
+                   'description': 'Nariman Pavilion is a à la carte venue at Rixos Montaza Alexandria, '
+                                  'serving levantine in a relaxed resort setting. Menu, service times, and '
+                                  'inclusion in meal plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['DINNER'],
+                   'reservation_required': True,
+                   'extra_charge': True,
+                   'dress_code': 'Resort-smart attire'},
+                  {'name': 'Azure Coast',
+                   'type': 'Seafood Grill',
+                   'cuisine': 'Mediterranean seafood',
+                   'description': 'Azure Coast is a seafood grill venue at Rixos Montaza Alexandria, serving '
+                                  'mediterranean seafood in a relaxed resort setting. Menu, service times, '
+                                  'and inclusion in meal plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['DINNER'],
+                   'reservation_required': False,
+                   'extra_charge': True,
+                   'dress_code': 'Resort-smart attire'},
+                  {'name': 'The Palace Lounge',
+                   'type': 'Lounge',
+                   'cuisine': 'Tea, coffee, and patisserie',
+                   'description': 'The Palace Lounge is a lounge venue at Rixos Montaza Alexandria, serving '
+                                  'tea, coffee, and patisserie in a relaxed resort setting. Menu, service '
+                                  'times, and inclusion in meal plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['DINNER'],
+                   'reservation_required': False,
+                   'extra_charge': True,
+                   'dress_code': 'Resort-smart attire'}],
+  'policies': [{'type': 'CHECK_IN',
+                'title': 'Arrival and departure',
+                'description': 'Check-in begins at 15:00 and check-out is by 12:00. Early arrival and late '
+                               'departure are subject to availability and may carry a charge.',
+                'conditions': {'check_in': '15:00', 'check_out': '12:00'}},
+               {'type': 'CANCELLATION',
+                'title': 'Cancellation',
+                'description': 'Flexible-rate bookings may be cancelled without charge until seven days '
+                               'before arrival. Later cancellation may incur a one-night charge; the booked '
+                               'rate terms take precedence.',
+                'conditions': {'late_fee': 'one night',
+                               'rate_plan_overrides': True,
+                               'free_cancellation_until_days': 7}},
+               {'type': 'MODIFICATION',
+                'title': 'Reservation changes',
+                'description': 'Reservation changes are subject to availability and the conditions of the '
+                               'selected rate. A change may alter the nightly price.',
+                'conditions': {'subject_to_availability': True}},
+               {'type': 'CHILDREN',
+                'title': 'Children and occupancy',
+                'description': 'Children are welcome. Maximum occupancy and child capacity vary by room '
+                               'type; each room category has its own listed capacity.',
+                'conditions': {'capacity_source': 'room_type'}},
+               {'type': 'EXTRA_BED',
+                'title': 'Extra beds and baby cots',
+                'description': 'Extra-bed and cot requests must be made in advance and are subject to room '
+                               'layout, availability, and any applicable charge.',
+                'conditions': {'pre_request': True}},
+               {'type': 'PETS',
+                'title': 'Pets',
+                'description': 'Pets are not accommodated, except where applicable law requires otherwise. '
+                               'Confirm service-animal arrangements directly with the hotel.',
+                'conditions': {'pets_allowed': False, 'service_animal_confirmation': True}},
+               {'type': 'SMOKING',
+                'title': 'Smoking',
+                'description': 'Guest rooms are non-smoking. Smoking is permitted only in designated outdoor '
+                               'areas where provided.',
+                'conditions': {'guest_rooms_smoking': False}},
+               {'type': 'DEPOSIT',
+                'title': 'Deposit and payment',
+                'description': 'A payment card may be requested to guarantee the stay, and a '
+                               'pre-authorisation may be taken at arrival. Actual requirements depend on the '
+                               'selected rate.',
+                'conditions': {'pre_authorisation': True, 'rate_plan_overrides': True}},
+               {'type': 'IDENTIFICATION',
+                'title': 'Guest identification',
+                'description': 'Each adult guest should present valid identification at check-in. '
+                               'Requirements for international guests may differ.',
+                'conditions': {'adult_identification': True}},
+               {'type': 'POOL',
+                'title': 'Pool and beach safety',
+                'description': 'Children must be supervised by a responsible adult in pool and beach areas. '
+                               'Facility hours and seasonal access are subject to posted notices.',
+                'conditions': {'children_supervision': True}},
+               {'type': 'DRESS_CODE',
+                'title': 'Restaurant dress',
+                'description': 'Resort-smart attire is requested in evening à la carte venues; swimwear is '
+                               'not suitable in indoor dining rooms.',
+                'conditions': {'evening_venues': 'resort-smart'}},
+               {'type': 'ACCESSIBILITY',
+                'title': 'Accessibility requests',
+                'description': 'Accessibility needs should be shared before arrival so the hotel can confirm '
+                               'the most suitable route, room, and assistance.',
+                'conditions': {'advance_notice_recommended': True}},
+               {'type': 'CLEANLINESS',
+                'title': 'Cleanliness and housekeeping',
+                'description': 'Rixos Montaza Alexandria is rated 9.3 out of 10 for cleanliness (sample '
+                               'guest rating, not an official score). Rooms are cleaned every day and linens '
+                               'and towels are changed on request or every 3 days. Bathrooms and high-touch '
+                               'surfaces are disinfected at each service. Pools and the beach area are '
+                               'cleaned and checked every day, and restaurants follow food-safety rules with '
+                               'daily checks.',
+                'conditions': {'scale': 10, 'sample': True, 'cleanliness_score': 9.3}},
+               {'type': 'HYGIENE',
+                'title': 'Hygiene and safety',
+                'description': 'Hand sanitiser is available in public areas. Water and ice are treated. Pool '
+                               'water is tested several times a day. Staff follow daily hygiene checklists. '
+                               '(Sample data.)',
+                'conditions': {'pool_water_checks_per_day': 3}}],
+  'rooms': [{'name': 'Club Superior Room',
+             'name_ar': 'كلوب سوبيريور غرفة',
+             'view': 'Sea View',
+             'bed': '1 King Bed',
+             'size_sqm': 43.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Club Superior Room is a superior room in the luxury coastal city resort '
+                            'portfolio. The 43 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a sea view. '
+                            'The room includes an open sleeping and sitting area. Pool access, where '
+                            'offered, is through the linked facility or room feature. Layout, views, and '
+                            'amenities should be confirmed directly with the hotel.',
+             'description_ar': 'كلوب سوبيريور غرفة: 43 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة '
+                               'بحرية (ع البحر). تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية '
+                               'للمشروع.',
+             'units': 25},
+            {'name': 'Deluxe Room Park View (Nariman)',
+             'name_ar': 'ديلوكس غرفة إطلالة على الحديقة الكبيرة (Nariman)',
+             'view': 'Park View',
+             'bed': '1 King Bed',
+             'size_sqm': 42.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Deluxe Room Park View (Nariman) is a deluxe room in the luxury coastal city '
+                            'resort portfolio. The 42 m² layout has 1 bedroom and 1 bathroom, with 1 king '
+                            'bed. It accommodates up to 2 adults and 1 children (3 guests total), with a '
+                            'park view. The room includes an open sleeping and sitting area. Pool access, '
+                            'where offered, is through the linked facility or room feature. Layout, views, '
+                            'and amenities should be confirmed directly with the hotel.',
+             'description_ar': 'ديلوكس غرفة إطلالة على الحديقة الكبيرة (Nariman): 42 متر مربع، سرير واحد '
+                               'كينج (سرير دبل كبير)، إطلالة على الحديقة الكبيرة. تتسع لحد 2 بالغين و1 '
+                               'أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Deluxe Room Sea View (Nariman)',
+             'name_ar': 'ديلوكس غرفة إطلالة بحرية (Nariman)',
+             'view': 'Sea View',
+             'bed': '1 King Bed',
+             'size_sqm': 46.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Deluxe Room Sea View (Nariman) is a deluxe room in the luxury coastal city '
+                            'resort portfolio. The 46 m² layout has 1 bedroom and 1 bathroom, with 1 king '
+                            'bed. It accommodates up to 2 adults and 1 children (3 guests total), with a sea '
+                            'view. The room includes an open sleeping and sitting area. Pool access, where '
+                            'offered, is through the linked facility or room feature. Layout, views, and '
+                            'amenities should be confirmed directly with the hotel.',
+             'description_ar': 'ديلوكس غرفة إطلالة بحرية (Nariman): 46 متر مربع، سرير واحد كينج (سرير دبل '
+                               'كبير)، إطلالة بحرية (ع البحر). تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. '
+                               'بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Premium Room Beach Access',
+             'name_ar': 'بريميوم غرفة وصول للشاطئ',
+             'view': 'Beachfront',
+             'bed': '1 King Bed',
+             'size_sqm': 44.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Premium Room Beach Access is a premium room in the luxury coastal city resort '
+                            'portfolio. The 44 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a beachfront. '
+                            'The room includes an open sleeping and sitting area. Pool access, where '
+                            'offered, is through the linked facility or room feature. Layout, views, and '
+                            'amenities should be confirmed directly with the hotel.',
+             'description_ar': 'بريميوم غرفة وصول للشاطئ: 44 متر مربع، سرير واحد كينج (سرير دبل كبير)، على '
+                               'البحر مباشرة. تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية '
+                               'للمشروع.',
+             'units': 25},
+            {'name': 'King Fouad Premium Room Sea View',
+             'name_ar': 'King Fouad بريميوم غرفة إطلالة بحرية',
+             'view': 'Sea View',
+             'bed': '1 King Bed',
+             'size_sqm': 41.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'King Fouad Premium Room Sea View is a premium room in the luxury coastal city '
+                            'resort portfolio. The 41 m² layout has 1 bedroom and 1 bathroom, with 1 king '
+                            'bed. It accommodates up to 2 adults and 1 children (3 guests total), with a sea '
+                            'view. The room includes an open sleeping and sitting area. Pool access, where '
+                            'offered, is through the linked facility or room feature. Layout, views, and '
+                            'amenities should be confirmed directly with the hotel.',
+             'description_ar': 'King Fouad بريميوم غرفة إطلالة بحرية: 41 متر مربع، سرير واحد كينج (سرير دبل '
+                               'كبير)، إطلالة بحرية (ع البحر). تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. '
+                               'بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Deluxe Suite Park View',
+             'name_ar': 'ديلوكس جناح إطلالة على الحديقة الكبيرة',
+             'view': 'Park View',
+             'bed': '1 King Bed',
+             'size_sqm': 56.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': False,
+             'description': 'Deluxe Suite Park View is a deluxe suite in the luxury coastal city resort '
+                            'portfolio. The 56 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a park view. '
+                            'The room includes a separate living area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'ديلوكس جناح إطلالة على الحديقة الكبيرة: 56 متر مربع، سرير واحد كينج (سرير '
+                               'دبل كبير)، إطلالة على الحديقة الكبيرة. تتسع لحد 2 بالغين و1 أطفال. فيها ركنة '
+                               'جلوس منفصلة. بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Deluxe Suite Sea View',
+             'name_ar': 'ديلوكس جناح إطلالة بحرية',
+             'view': 'Sea View',
+             'bed': '1 King Bed',
+             'size_sqm': 57.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': False,
+             'description': 'Deluxe Suite Sea View is a deluxe suite in the luxury coastal city resort '
+                            'portfolio. The 57 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a sea view. '
+                            'The room includes a separate living area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'ديلوكس جناح إطلالة بحرية: 57 متر مربع، سرير واحد كينج (سرير دبل كبير)، '
+                               'إطلالة بحرية (ع البحر). تتسع لحد 2 بالغين و1 أطفال. فيها ركنة جلوس منفصلة. '
+                               'بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Family Duplex Suite',
+             'name_ar': 'عائلية دوبلكس جناح',
+             'view': 'Garden View',
+             'bed': '1 King Bed',
+             'size_sqm': 53.0,
+             'max_adults': 3,
+             'max_children': 1,
+             'balcony': False,
+             'description': 'Family Duplex Suite is a family suite in the luxury coastal city resort '
+                            'portfolio. The 53 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 3 adults and 1 children (4 guests total), with a garden '
+                            'view. The room includes a separate living area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'عائلية دوبلكس جناح: 53 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة على '
+                               'الحديقة. تتسع لحد 3 بالغين و1 أطفال. فيها ركنة جلوس منفصلة. بيانات تجريبية '
+                               'للمشروع.',
+             'units': 8},
+            {'name': 'Salamlek Palace Grand Suite',
+             'name_ar': 'Salamlek Palace جراند جناح',
+             'view': 'Sea View',
+             'bed': '1 King Bed',
+             'size_sqm': 52.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Salamlek Palace Grand Suite is a suite suite in the luxury coastal city resort '
+                            'portfolio. The 52 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a sea view. '
+                            'The room includes a separate living area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'Salamlek Palace جراند جناح: 52 متر مربع، سرير واحد كينج (سرير دبل كبير)، '
+                               'إطلالة بحرية (ع البحر). تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. فيها ركنة '
+                               'جلوس منفصلة. بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Salamlek Palace Royal Suite',
+             'name_ar': 'Salamlek Palace جناح ملكي',
+             'view': 'Garden View',
+             'bed': '1 King Bed',
+             'size_sqm': 84.0,
+             'max_adults': 3,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Salamlek Palace Royal Suite is a royal suite in the luxury coastal city resort '
+                            'portfolio. The 84 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 3 adults and 1 children (4 guests total), with a garden '
+                            'view. The room includes a separate living area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'Salamlek Palace جناح ملكي: 84 متر مربع، سرير واحد كينج (سرير دبل كبير)، '
+                               'إطلالة على الحديقة. تتسع لحد 3 بالغين و1 أطفال. فيها بلكونة. فيها ركنة جلوس '
+                               'منفصلة. بيانات تجريبية للمشروع.',
+             'units': 2},
+            {'name': 'One Bedroom Bungalow',
+             'name_ar': 'غرفة نوم واحدة بنجلو',
+             'view': 'Park View',
+             'bed': '1 King Bed',
+             'size_sqm': 34.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': False,
+             'description': 'One Bedroom Bungalow is a bungalow bungalow in the luxury coastal city resort '
+                            'portfolio. The 34 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a park view. '
+                            'The room includes a separate living area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'غرفة نوم واحدة بنجلو: 34 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة '
+                               'على الحديقة الكبيرة. تتسع لحد 2 بالغين و1 أطفال. فيها تراس. فيها ركنة جلوس '
+                               'منفصلة. بيانات تجريبية للمشروع.',
+             'units': 6},
+            {'name': 'Two Bedroom Bungalow',
+             'name_ar': 'غرفتين نوم بنجلو',
+             'view': 'Beachfront',
+             'bed': '1 King Bed in Main Bedroom and Twin Beds in Second Bedroom',
+             'size_sqm': 48.0,
+             'max_adults': 4,
+             'max_children': 2,
+             'balcony': False,
+             'description': 'Two Bedroom Bungalow is a bungalow bungalow in the luxury coastal city resort '
+                            'portfolio. The 48 m² layout has 2 bedrooms and 2 bathrooms, with 1 king bed in '
+                            'main bedroom and twin beds in second bedroom. It accommodates up to 4 adults '
+                            'and 2 children (6 guests total), with a beachfront. The room includes a '
+                            'separate living area and a dining area. Pool access, where offered, is through '
+                            'the linked facility or room feature. Layout, views, and amenities should be '
+                            'confirmed directly with the hotel.',
+             'description_ar': 'غرفتين نوم بنجلو: 48 متر مربع، سرير كينج في غرفة النوم الرئيسية وسريرين في '
+                               'الغرف الإضافية، على البحر مباشرة. تتسع لحد 4 بالغين و2 أطفال. فيها تراس. '
+                               'فيها ركنة جلوس منفصلة. بيانات تجريبية للمشروع.',
+             'units': 6},
+            {'name': 'Three Bedroom Bungalow',
+             'name_ar': 'ثلاث غرف نوم بنجلو',
+             'view': 'Park View',
+             'bed': '1 King Bed in Main Bedroom and Twin Beds in Second Bedroom',
+             'size_sqm': 65.0,
+             'max_adults': 6,
+             'max_children': 3,
+             'balcony': False,
+             'description': 'Three Bedroom Bungalow is a bungalow bungalow in the luxury coastal city resort '
+                            'portfolio. The 65 m² layout has 3 bedrooms and 3 bathrooms, with 1 king bed in '
+                            'main bedroom and twin beds in second bedroom. It accommodates up to 6 adults '
+                            'and 3 children (9 guests total), with a park view. The room includes a separate '
+                            'living area and a dining area. Pool access, where offered, is through the '
+                            'linked facility or room feature. Layout, views, and amenities should be '
+                            'confirmed directly with the hotel.',
+             'description_ar': 'ثلاث غرف نوم بنجلو: 65 متر مربع، سرير كينج في غرفة النوم الرئيسية وسريرين في '
+                               'الغرف الإضافية، إطلالة على الحديقة الكبيرة. تتسع لحد 6 بالغين و3 أطفال. فيها '
+                               'تراس. فيها ركنة جلوس منفصلة. بيانات تجريبية للمشروع.',
+             'units': 6},
+            {'name': 'Deluxe Room Sea View Twin Beds',
+             'name_ar': 'ديلوكس غرفة سريرين منفصلين إطلالة على البحر',
+             'view': 'Sea View',
+             'bed': '2 Twin Beds',
+             'size_sqm': 40.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Deluxe Room Sea View Twin Beds is a deluxe room in the luxury beachfront resort '
+                            'portfolio. The 40 m² layout has 1 bedroom and 1 bathroom, with 2 twin beds. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a sea view. '
+                            'Layout, views, and amenities should be confirmed directly with the hotel.',
+             'description_ar': 'ديلوكس غرفة سريرين منفصلين: 40 متر مربع، سريرين منفصلين، إطلالة على البحر. '
+                               'تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Superior Room Park View Twin Beds',
+             'name_ar': 'سوبيريور غرفة سريرين منفصلين إطلالة على Park',
+             'view': 'Park View',
+             'bed': '2 Twin Beds',
+             'size_sqm': 38.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Superior Room Park View Twin Beds is a superior room in the luxury beachfront '
+                            'resort portfolio. The 38 m² layout has 1 bedroom and 1 bathroom, with 2 twin '
+                            'beds. It accommodates up to 2 adults and 1 children (3 guests total), with a '
+                            'park view. Layout, views, and amenities should be confirmed directly with the '
+                            'hotel.',
+             'description_ar': 'سوبيريور غرفة سريرين منفصلين: 38 متر مربع، سريرين منفصلين، إطلالة على Park. '
+                               'تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Standard Room Garden View Twin Beds',
+             'name_ar': 'ستاندرد غرفة سريرين منفصلين إطلالة على الحديقة',
+             'view': 'Garden View',
+             'bed': '2 Twin Beds',
+             'size_sqm': 35.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Standard Room Garden View Twin Beds is a standard room in the luxury beachfront '
+                            'resort portfolio. The 35 m² layout has 1 bedroom and 1 bathroom, with 2 twin '
+                            'beds. It accommodates up to 2 adults and 1 children (3 guests total), with a '
+                            'garden view. Layout, views, and amenities should be confirmed directly with the '
+                            'hotel.',
+             'description_ar': 'ستاندرد غرفة سريرين منفصلين: 35 متر مربع، سريرين منفصلين، إطلالة على '
+                               'الحديقة. تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 25}],
+  'faqs': [('en',
+            'rooms',
+            'Which room types can I compare?',
+            'I can compare the room categories, occupancy, layout, outlook, and registered amenities shown '
+            'for this property.'),
+           ('en',
+            'family',
+            'Which rooms suit a family?',
+            'Room suitability depends on the registered adult and child capacity. Share your party size and '
+            'I can narrow the options.'),
+           ('en',
+            'rates',
+            'What is included in the rate?',
+            'Inclusions depend on the selected rate plan. The plan lists its meal basis, included services, '
+            'and conditions.'),
+           ('en',
+            'availability',
+            'Can you check availability?',
+            'Yes. Please share your check-in and check-out dates, number of adults, children, and rooms '
+            'required.'),
+           ('en',
+            'policies',
+            'What time is check-in?',
+            'The listed check-in time is indicative; please confirm current arrangements with the hotel.'),
+           ('en',
+            'facilities',
+            'What facilities are available?',
+            'Facilities vary by property. I can share the facilities linked to the hotel you select.'),
+           ('en',
+            'dining',
+            'Do I need to reserve a restaurant?',
+            'Reservation conditions vary by venue and are shown with each restaurant where specified.'),
+           ('en',
+            'offers',
+            'Can an offer be combined with another offer?',
+            'Combination rules are shown on each offer when the hotel has supplied them.'),
+           ('en',
+            'contact',
+            'Can you give me the official hotel contact?',
+            'Official contact details are not yet confirmed. Please use a contact channel published by the '
+            'hotel.'),
+           ('en',
+            'transport',
+            'Can you arrange airport transportation?',
+            'Transport options depend on the selected property. Service information is indicative and should '
+            'be confirmed with the hotel.'),
+           ('ar',
+            'rooms',
+            'ما أنواع الغرف التي يمكنني مقارنتها؟',
+            'يمكنني مقارنة فئات الغرف والسعة والتصميم والإطلالة والميزات المسجلة لهذا الفندق.'),
+           ('ar',
+            'family',
+            'ما الغرف المناسبة للعائلات؟',
+            'تعتمد ملاءمة الغرفة على السعة المسجلة للبالغين والأطفال. اذكر عدد أفراد مجموعتك لأساعدك في '
+            'تحديد الخيارات.'),
+           ('ar',
+            'rates',
+            'ما الذي يشمله السعر؟',
+            'تختلف المزايا حسب خطة السعر. توضح الخطة نوع الوجبات والخدمات المشمولة والشروط.'),
+           ('ar',
+            'availability',
+            'هل يمكنكم التحقق من التوافر؟',
+            'نعم. أرسل تاريخي الوصول والمغادرة وعدد البالغين والأطفال والغرف المطلوبة.'),
+           ('ar',
+            'policies',
+            'ما موعد تسجيل الوصول؟',
+            'موعد تسجيل الوصول المدرج إرشادي؛ يُرجى تأكيد الترتيبات الحالية مع الفندق.'),
+           ('ar',
+            'facilities',
+            'ما المرافق المتاحة؟',
+            'تختلف المرافق حسب الفندق. يمكنني عرض المرافق المرتبطة بالفرع الذي تختاره.'),
+           ('ar',
+            'dining',
+            'هل أحتاج إلى حجز المطعم؟',
+            'تختلف شروط الحجز حسب المطعم، وتظهر عند توفرها في معلومات كل مطعم.'),
+           ('ar',
+            'offers',
+            'هل يمكن الجمع بين عرضين؟',
+            'تُعرض قواعد الجمع ضمن كل عرض عندما تكون مسجلة لدى الفندق.'),
+           ('ar',
+            'contact',
+            'هل يمكنكم تزويدي بجهة الاتصال الرسمية؟',
+            'بيانات الاتصال الرسمية غير مؤكدة بعد. يُرجى استخدام وسيلة اتصال منشورة من الفندق.'),
+           ('ar',
+            'transport',
+            'هل يمكن ترتيب النقل من المطار؟',
+            'تختلف خيارات النقل حسب الفندق. معلومات الخدمة إرشادية ويجب تأكيدها مع الفندق.'),
+           ('en',
+            'cleanliness',
+            'How clean is the hotel?',
+            'Rixos Montaza Alexandria is rated 9.3 out of 10 for cleanliness (sample guest rating, not an '
+            'official score). Rooms are cleaned every day and linens and towels are changed on request or '
+            'every 3 days. Bathrooms and high-touch surfaces are disinfected at each service. Pools and the '
+            'beach area are cleaned and checked every day, and restaurants follow food-safety rules with '
+            'daily checks.'),
+           ('en',
+            'cleanliness',
+            'How often are the rooms cleaned?',
+            'Rooms are cleaned every day. Fresh towels and linen are provided on request, and linen is '
+            'changed every 3 days.'),
+           ('en',
+            'services',
+            'What services and facilities are available?',
+            "Rixos Montaza Alexandria offers: Airport Transfers, Business Centre, Children's Pool, Concierge "
+            'Desk, Daily Housekeeping, Doctor on Call, Evening Entertainment, Fitness Centre, Free Wi-Fi, '
+            "Gift Shop, Guest Parking, In-Room Dining, Kids' Club, Laundry Service, Meeting Rooms, Private "
+            'Beach, Restaurants and Bars, Spa and Wellness Centre, Swimming Pools.'),
+           ('en',
+            'views',
+            'Which room views are available?',
+            'Rixos Montaza Alexandria has rooms with these views: Beachfront, Garden View, Park View, Sea '
+            'View. Ask me about a specific view and I will list the rooms.'),
+           ('en',
+            'views',
+            'Do you have sea view rooms?',
+            'Yes. Sea view rooms: Club Superior Room, Deluxe Room Sea View (Nariman), Premium Room Beach '
+            'Access, King Fouad Premium Room Sea View, Deluxe Suite Sea View, Salamlek Palace Grand Suite, '
+            'Two Bedroom Bungalow.'),
+           ('en',
+            'views',
+            'Do you have garden view rooms?',
+            'Yes. Garden view rooms: Deluxe Room Park View (Nariman), Deluxe Suite Park View, Family Duplex '
+            'Suite, Salamlek Palace Royal Suite, One Bedroom Bungalow, Three Bedroom Bungalow.'),
+           ('en', 'views', 'Do you have pool view rooms?', 'No pool view rooms are listed for this hotel.'),
+           ('en',
+            'location',
+            'Where is the hotel?',
+            'Rixos Montaza Alexandria is in Alexandria (Montaza Palace Gardens, Alexandria).'),
+           ('en',
+            'best_for',
+            'Who is this hotel best for?',
+            'Rixos Montaza Alexandria suits couples, culture lovers, and short city-and-beach breaks.'),
+           ('en', 'wifi', 'Is Wi-Fi free?', 'Yes. Free Wi-Fi is available in rooms and public areas.'),
+           ('en',
+            'beach',
+            'Is there a beach?',
+            'Yes. Rixos Montaza Alexandria has a beach area with loungers; some services like water sports '
+            'cost extra.'),
+           ('en', 'pool', 'Does the hotel have a swimming pool?', "Yes. There is also a children's pool."),
+           ('en',
+            'kids',
+            'Is the hotel good for children?',
+            "Yes. There is a kids club and a children's pool."),
+           ('en', 'spa', 'Is there a spa or gym?', 'Yes. Spa and wellness centre. Fitness centre.'),
+           ('en',
+            'dining',
+            'What restaurants are there?',
+            'Restaurants: The Garden Table (International and Egyptian), Nariman Pavilion (Levantine), Azure '
+            'Coast (Mediterranean seafood), The Palace Lounge (Tea, coffee, and patisserie).'),
+           ('en',
+            'transport',
+            'Do you offer airport transfer?',
+            'Yes, airport transfer can be arranged for an extra charge.'),
+           ('en', 'parking', 'Is there parking?', 'Yes, guest parking is available.'),
+           ('en', 'medical', 'Is there a doctor?', 'A doctor is on call 24 hours.'),
+           ('en',
+            'sample',
+            'Is this official Rixos information?',
+            'No. This is sample data made for a demo project, not official Rixos information.'),
+           ('ar',
+            'cleanliness',
+            'النظافة عندكم عاملة إزاي؟',
+            'تقييم النظافة في Rixos Montaza Alexandria حوالي 9.3 من 10 (تقييم تجريبي مش رسمي). الغرف بتتنضف '
+            'كل يوم، والفوط والمفروشات بتتغير حسب الطلب أو كل 3 أيام، والحمامات والأسطح بتتعقم، والمسابح '
+            'والشاطئ بيتنضفوا ويتراجعوا كل يوم.'),
+           ('ar',
+            'cleanliness',
+            'الغرف بتتنضف كام مرة؟',
+            'الغرف بتتنضف كل يوم، ولو عايز فوط جديدة في أي وقت اطلبها من الاستقبال.'),
+           ('ar',
+            'services',
+            'ايه الخدمات والمرافق المتاحة؟',
+            'في Rixos Montaza Alexandria متاح: بيزنس سنتر، ترفيه ليلي، توصيل من وإلى المطار، جيم، خدمة غرف، '
+            'دكتور تحت الطلب، ركن سيارات، سبا، شاطئ خاص، قاعات اجتماعات، كونسيرج، محل هدايا، مسابح، مسبح '
+            'أطفال، مطاعم وبارات، مغسلة، نادي أطفال، نظافة يومية للغرف، واي فاي مجاني.'),
+           ('ar',
+            'views',
+            'ايه الاطلالات المتاحة للغرف؟',
+            'في Rixos Montaza Alexandria فيه غرف بإطلالات: إطلالة بحرية (ع البحر)، إطلالة على الحديقة، '
+            'إطلالة على الحديقة الكبيرة، على البحر مباشرة. اسألني عن إطلالة معينة وأقولك الغرف.'),
+           ('ar',
+            'views',
+            'فيه غرف ع البحر؟',
+            'ايوه، غرف إطلالة بحرية: كلوب سوبيريور غرفة، ديلوكس غرفة إطلالة بحرية (Nariman)، بريميوم غرفة '
+            'وصول للشاطئ، King Fouad بريميوم غرفة إطلالة بحرية، ديلوكس جناح إطلالة بحرية، Salamlek Palace '
+            'جراند جناح، غرفتين نوم بنجلو.'),
+           ('ar',
+            'views',
+            'فيه غرف اطلالة حديقة؟',
+            'ايوه، غرف إطلالة حديقة: ديلوكس غرفة إطلالة على الحديقة الكبيرة (Nariman)، ديلوكس جناح إطلالة '
+            'على الحديقة الكبيرة، عائلية دوبلكس جناح، Salamlek Palace جناح ملكي، غرفة نوم واحدة بنجلو، ثلاث '
+            'غرف نوم بنجلو.'),
+           ('ar', 'views', 'فيه غرف اطلالة مسبح؟', 'مفيش غرف إطلالة مسبح مسجلة في الفرع ده.'),
+           ('ar',
+            'location',
+            'الفندق فين؟',
+            'Rixos Montaza Alexandria في الإسكندرية (حدائق قصر المنتزه، الإسكندرية).'),
+           ('ar',
+            'best_for',
+            'الفندق ده مناسب لمين؟',
+            'Rixos Montaza Alexandria مناسب لـ الأزواج ومحبي التاريخ والإجازات القصيرة بين المدينة والبحر.'),
+           ('ar', 'wifi', 'الواي فاي مجاني؟', 'ايوه، الواي فاي مجاني في الغرف والأماكن العامة.'),
+           ('ar',
+            'beach',
+            'فيه شاطئ؟',
+            'ايوه، فيه شاطئ بشماسي وكراسي، وبعض الأنشطة زي الرياضات المائية بمصاريف إضافية.'),
+           ('ar', 'pool', 'فيه مسبح؟', 'ايوه، فيه مسابح ومسبح للأطفال.'),
+           ('ar', 'kids', 'الفندق مناسب للأطفال؟', 'ايوه، فيه نادي أطفال ومسبح للأطفال.'),
+           ('ar', 'spa', 'فيه سبا أو جيم؟', 'ايوه، سبا ومركز صحي. وجيم.'),
+           ('ar',
+            'dining',
+            'ايه المطاعم الموجودة؟',
+            'المطاعم: The Garden Table، Nariman Pavilion، Azure Coast، The Palace Lounge.'),
+           ('ar', 'transport', 'فيه توصيل من المطار؟', 'ايوه، ممكن ترتيب توصيل من المطار بمصاريف إضافية.'),
+           ('ar', 'parking', 'فيه جراج؟', 'ايوه، فيه ركن سيارات للنزلاء.'),
+           ('ar', 'medical', 'فيه دكتور؟', 'ايوه، دكتور تحت الطلب 24 ساعة.'),
+           ('ar',
+            'sample',
+            'دي معلومات رسمية من ريكسوس؟',
+            'لا، دي بيانات تجريبية معمولة لمشروع تجريبي، مش معلومات رسمية من ريكسوس.')]},
+ {'name': 'Rixos Premium Alamein',
+  'data_status': 'SAMPLE',
+  'cleanliness_score': 9.6,
+  'profile': {'description': 'A modern Mediterranean beachfront resort in New Alamein, with a varied suite '
+                             'portfolio, family accommodation, swimming pools, and dining venues designed '
+                             'around the North Coast setting.',
+              'category': 'Luxury beachfront resort',
+              'star_rating': 5,
+              'highlights': ['Mediterranean beachfront setting',
+                             'Suites and family accommodation',
+                             'Pools',
+                             'Dining venues',
+                             'Cleanliness rating 9.6/10 (sample)',
+                             'Views: Beachfront, Garden View, Panoramic Sea View, Pool View, Sea View'],
+              'check_in': '15:00',
+              'check_out': '12:00',
+              'reception_hours': '24-hour reception',
+              'accessibility': 'Selected accessible routes and room attributes are listed; confirm exact '
+                               'arrangements.',
+              'services_text': 'Services at Rixos Premium Alamein: Airport Transfers, Babysitting Service, '
+                               "Beach Club, Business Centre, Children's Pool, Concierge Desk, Daily "
+                               'Housekeeping, Doctor on Call, Evening Entertainment, Fitness Centre, Free '
+                               "Wi-Fi, Gift Shop, Guest Parking, In-Room Dining, Kids' Club, Laundry "
+                               'Service, Private Beach, Restaurants and Bars, Spa and Wellness Centre, '
+                               'Sports Courts, Swimming Pools, Water Sports Centre. Cleanliness rating '
+                               '(sample): 9.6/10. 24-hour reception. Location: New Alamein beachfront, North '
+                               'Coast. Best for families and summer beach holidays. Room views available: '
+                               'Beachfront, Garden View, Panoramic Sea View, Pool View, Sea View.',
+              'website': None},
+  'services': [{'code': 'PRIVATE_BEACH',
+                'description': 'Indicative private beach service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '08:00-20:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SWIMMING_POOL',
+                'description': 'Indicative swimming pools service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '08:00-20:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'RESTAURANT',
+                'description': 'Indicative restaurants and bars service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SPA',
+                'description': 'Indicative spa and wellness centre service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': True,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'GYM',
+                'description': 'Indicative fitness centre service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'KIDS_CLUB',
+                'description': "Indicative kids' club service; operating arrangements vary seasonally.",
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'WATER_SPORTS',
+                'description': 'Indicative water sports centre service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': True,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'PARKING',
+                'description': 'Indicative guest parking service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'KIDS_POOL',
+                'description': "Indicative children's pool service; operating arrangements vary seasonally.",
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '08:00-20:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'BEACH_CLUB',
+                'description': 'Indicative beach club service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '08:00-20:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'ROOM_SERVICE',
+                'description': 'Indicative in-room dining service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'CONCIERGE',
+                'description': 'Indicative concierge desk service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'AIRPORT_TRANSFER',
+                'description': 'Indicative airport transfers service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'ENTERTAINMENT',
+                'description': 'Indicative evening entertainment service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SPORTS_COURTS',
+                'description': 'Indicative sports courts service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'WIFI_HOTEL',
+                'description': 'Free Wi-Fi in rooms and public areas.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '24 hours'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'HOUSEKEEPING',
+                'description': 'Daily room cleaning, fresh towels, and evening turndown on request.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'MEDICAL',
+                'description': 'Doctor on call and first-aid support, 24 hours.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '24 hours'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SHOP',
+                'description': 'Souvenirs, beachwear, and daily essentials.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'BUSINESS_CENTER',
+                'description': 'Printing, copying, and work space for guests.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'BABYSITTING',
+                'description': 'Babysitting on request with advance booking; extra charge.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': True,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'LAUNDRY',
+                'description': 'Laundry and pressing service; additional charges may apply.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': True,
+                'available': True}],
+  'restaurants': [{'name': 'Salt & Shore',
+                   'type': 'All-Day Dining',
+                   'cuisine': 'Mediterranean',
+                   'description': 'Salt & Shore is a all-day dining venue at Rixos Premium Alamein, serving '
+                                  'mediterranean in a relaxed resort setting. Menu, service times, and '
+                                  'inclusion in meal plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['BREAKFAST', 'DINNER'],
+                   'reservation_required': False,
+                   'extra_charge': False,
+                   'dress_code': 'Resort-smart attire'},
+                  {'name': 'Olive Grove',
+                   'type': 'À La Carte',
+                   'cuisine': 'Italian',
+                   'description': 'Olive Grove is a à la carte venue at Rixos Premium Alamein, serving '
+                                  'italian in a relaxed resort setting. Menu, service times, and inclusion '
+                                  'in meal plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['DINNER'],
+                   'reservation_required': True,
+                   'extra_charge': True,
+                   'dress_code': 'Resort-smart attire'},
+                  {'name': 'Blue Waters Grill',
+                   'type': 'Seafood Grill',
+                   'cuisine': 'Seafood',
+                   'description': 'Blue Waters Grill is a seafood grill venue at Rixos Premium Alamein, '
+                                  'serving seafood in a relaxed resort setting. Menu, service times, and '
+                                  'inclusion in meal plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['DINNER'],
+                   'reservation_required': False,
+                   'extra_charge': True,
+                   'dress_code': 'Resort-smart attire'},
+                  {'name': 'Dune Lounge',
+                   'type': 'Lounge',
+                   'cuisine': 'Light bites and refreshments',
+                   'description': 'Dune Lounge is a lounge venue at Rixos Premium Alamein, serving light '
+                                  'bites and refreshments in a relaxed resort setting. Menu, service times, '
+                                  'and inclusion in meal plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['DINNER'],
+                   'reservation_required': False,
+                   'extra_charge': True,
+                   'dress_code': 'Resort-smart attire'},
+                  {'name': 'The Market',
+                   'type': 'Buffet',
+                   'cuisine': 'International',
+                   'description': 'The Market is a buffet venue at Rixos Premium Alamein, serving '
+                                  'international in a relaxed resort setting. Menu, service times, and '
+                                  'inclusion in meal plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['BREAKFAST', 'DINNER'],
+                   'reservation_required': False,
+                   'extra_charge': False,
+                   'dress_code': 'Resort-smart attire'}],
+  'policies': [{'type': 'CHECK_IN',
+                'title': 'Arrival and departure',
+                'description': 'Check-in begins at 15:00 and check-out is by 12:00. Early arrival and late '
+                               'departure are subject to availability and may carry a charge.',
+                'conditions': {'check_in': '15:00', 'check_out': '12:00'}},
+               {'type': 'CANCELLATION',
+                'title': 'Cancellation',
+                'description': 'Flexible-rate bookings may be cancelled without charge until seven days '
+                               'before arrival. Later cancellation may incur a one-night charge; the booked '
+                               'rate terms take precedence.',
+                'conditions': {'late_fee': 'one night',
+                               'rate_plan_overrides': True,
+                               'free_cancellation_until_days': 7}},
+               {'type': 'MODIFICATION',
+                'title': 'Reservation changes',
+                'description': 'Reservation changes are subject to availability and the conditions of the '
+                               'selected rate. A change may alter the nightly price.',
+                'conditions': {'subject_to_availability': True}},
+               {'type': 'CHILDREN',
+                'title': 'Children and occupancy',
+                'description': 'Children are welcome. Maximum occupancy and child capacity vary by room '
+                               'type; each room category has its own listed capacity.',
+                'conditions': {'capacity_source': 'room_type'}},
+               {'type': 'EXTRA_BED',
+                'title': 'Extra beds and baby cots',
+                'description': 'Extra-bed and cot requests must be made in advance and are subject to room '
+                               'layout, availability, and any applicable charge.',
+                'conditions': {'pre_request': True}},
+               {'type': 'PETS',
+                'title': 'Pets',
+                'description': 'Pets are not accommodated, except where applicable law requires otherwise. '
+                               'Confirm service-animal arrangements directly with the hotel.',
+                'conditions': {'pets_allowed': False, 'service_animal_confirmation': True}},
+               {'type': 'SMOKING',
+                'title': 'Smoking',
+                'description': 'Guest rooms are non-smoking. Smoking is permitted only in designated outdoor '
+                               'areas where provided.',
+                'conditions': {'guest_rooms_smoking': False}},
+               {'type': 'DEPOSIT',
+                'title': 'Deposit and payment',
+                'description': 'A payment card may be requested to guarantee the stay, and a '
+                               'pre-authorisation may be taken at arrival. Actual requirements depend on the '
+                               'selected rate.',
+                'conditions': {'pre_authorisation': True, 'rate_plan_overrides': True}},
+               {'type': 'IDENTIFICATION',
+                'title': 'Guest identification',
+                'description': 'Each adult guest should present valid identification at check-in. '
+                               'Requirements for international guests may differ.',
+                'conditions': {'adult_identification': True}},
+               {'type': 'POOL',
+                'title': 'Pool and beach safety',
+                'description': 'Children must be supervised by a responsible adult in pool and beach areas. '
+                               'Facility hours and seasonal access are subject to posted notices.',
+                'conditions': {'children_supervision': True}},
+               {'type': 'DRESS_CODE',
+                'title': 'Restaurant dress',
+                'description': 'Resort-smart attire is requested in evening à la carte venues; swimwear is '
+                               'not suitable in indoor dining rooms.',
+                'conditions': {'evening_venues': 'resort-smart'}},
+               {'type': 'ACCESSIBILITY',
+                'title': 'Accessibility requests',
+                'description': 'Accessibility needs should be shared before arrival so the hotel can confirm '
+                               'the most suitable route, room, and assistance.',
+                'conditions': {'advance_notice_recommended': True}},
+               {'type': 'CLEANLINESS',
+                'title': 'Cleanliness and housekeeping',
+                'description': 'Rixos Premium Alamein is rated 9.6 out of 10 for cleanliness (sample guest '
+                               'rating, not an official score). Rooms are cleaned every day and linens and '
+                               'towels are changed on request or every 3 days. Bathrooms and high-touch '
+                               'surfaces are disinfected at each service. Pools and the beach area are '
+                               'cleaned and checked every day, and restaurants follow food-safety rules with '
+                               'daily checks.',
+                'conditions': {'scale': 10, 'sample': True, 'cleanliness_score': 9.6}},
+               {'type': 'HYGIENE',
+                'title': 'Hygiene and safety',
+                'description': 'Hand sanitiser is available in public areas. Water and ice are treated. Pool '
+                               'water is tested several times a day. Staff follow daily hygiene checklists. '
+                               '(Sample data.)',
+                'conditions': {'pool_water_checks_per_day': 3}}],
+  'rooms': [{'name': 'Deluxe Room King Bed',
+             'name_ar': 'ديلوكس غرفة سرير كينج',
+             'view': 'Pool View',
+             'bed': '1 King Bed',
+             'size_sqm': 45.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Deluxe Room King Bed is a deluxe room in the luxury beachfront resort '
+                            'portfolio. The 45 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a pool view. '
+                            'The room includes an open sleeping and sitting area. Pool access, where '
+                            'offered, is through the linked facility or room feature. Layout, views, and '
+                            'amenities should be confirmed directly with the hotel.',
+             'description_ar': 'ديلوكس غرفة سرير كينج: 45 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة '
+                               'على المسبح. تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Deluxe Room Twin Beds',
+             'name_ar': 'ديلوكس غرفة سريرين منفصلين',
+             'view': 'Garden View',
+             'bed': '2 Twin Beds',
+             'size_sqm': 36.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Deluxe Room Twin Beds is a deluxe room in the luxury beachfront resort '
+                            'portfolio. The 36 m² layout has 1 bedroom and 1 bathroom, with 2 twin beds. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a garden '
+                            'view. The room includes an open sleeping and sitting area. Pool access, where '
+                            'offered, is through the linked facility or room feature. Layout, views, and '
+                            'amenities should be confirmed directly with the hotel.',
+             'description_ar': 'ديلوكس غرفة سريرين منفصلين: 36 متر مربع، سريرين منفصلين، إطلالة على الحديقة. '
+                               'تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Premium Room Panoramic View',
+             'name_ar': 'بريميوم غرفة إطلالة بانورامية',
+             'view': 'Panoramic Sea View',
+             'bed': '1 King Bed',
+             'size_sqm': 38.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Premium Room Panoramic View is a premium room in the luxury beachfront resort '
+                            'portfolio. The 38 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a panoramic '
+                            'sea view. The room includes an open sleeping and sitting area. Pool access, '
+                            'where offered, is through the linked facility or room feature. Layout, views, '
+                            'and amenities should be confirmed directly with the hotel.',
+             'description_ar': 'بريميوم غرفة إطلالة بانورامية: 38 متر مربع، سرير واحد كينج (سرير دبل كبير)، '
+                               'إطلالة بانورامية على البحر. تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات '
+                               'تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Club Superior Room',
+             'name_ar': 'كلوب سوبيريور غرفة',
+             'view': 'Panoramic Sea View',
+             'bed': '1 King Bed',
+             'size_sqm': 43.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Club Superior Room is a superior room in the luxury beachfront resort '
+                            'portfolio. The 43 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a panoramic '
+                            'sea view. The room includes an open sleeping and sitting area. Pool access, '
+                            'where offered, is through the linked facility or room feature. Layout, views, '
+                            'and amenities should be confirmed directly with the hotel.',
+             'description_ar': 'كلوب سوبيريور غرفة: 43 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة '
+                               'بانورامية على البحر. تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية '
+                               'للمشروع.',
+             'units': 25},
+            {'name': 'Chalet Beach Front',
+             'name_ar': 'شاليه على الشاطئ',
+             'view': 'Beachfront',
+             'bed': '1 King Bed',
+             'size_sqm': 39.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': False,
+             'description': 'Chalet Beach Front is a deluxe bungalow in the luxury beachfront resort '
+                            'portfolio. The 39 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a beachfront. '
+                            'The room includes a separate living area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'شاليه على الشاطئ: 39 متر مربع، سرير واحد كينج (سرير دبل كبير)، على البحر '
+                               'مباشرة. تتسع لحد 2 بالغين و1 أطفال. فيها تراس. فيها ركنة جلوس منفصلة. بيانات '
+                               'تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Junior Suite',
+             'name_ar': 'جناح جونيور',
+             'view': 'Pool View',
+             'bed': '1 King Bed',
+             'size_sqm': 53.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': False,
+             'description': 'Junior Suite is a junior suite suite in the luxury beachfront resort portfolio. '
+                            'The 53 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It accommodates '
+                            'up to 2 adults and 1 children (3 guests total), with a pool view. The room '
+                            'includes a separate living area. Pool access, where offered, is through the '
+                            'linked facility or room feature. Layout, views, and amenities should be '
+                            'confirmed directly with the hotel.',
+             'description_ar': 'جناح جونيور: 53 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة على المسبح. '
+                               'تتسع لحد 2 بالغين و1 أطفال. فيها ركنة جلوس منفصلة. بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Deluxe Suite',
+             'name_ar': 'ديلوكس جناح',
+             'view': 'Sea View',
+             'bed': '1 King Bed',
+             'size_sqm': 61.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Deluxe Suite is a deluxe suite in the luxury beachfront resort portfolio. The '
+                            '61 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It accommodates up '
+                            'to 2 adults and 1 children (3 guests total), with a sea view. The room includes '
+                            'a separate living area. Pool access, where offered, is through the linked '
+                            'facility or room feature. Layout, views, and amenities should be confirmed '
+                            'directly with the hotel.',
+             'description_ar': 'ديلوكس جناح: 61 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة بحرية (ع '
+                               'البحر). تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. فيها ركنة جلوس منفصلة. '
+                               'بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Premium Suite Panoramic View',
+             'name_ar': 'بريميوم جناح إطلالة بانورامية',
+             'view': 'Panoramic Sea View',
+             'bed': '1 King Bed',
+             'size_sqm': 53.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Premium Suite Panoramic View is a premium suite in the luxury beachfront resort '
+                            'portfolio. The 53 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a panoramic '
+                            'sea view. The room includes a separate living area. Pool access, where offered, '
+                            'is through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'بريميوم جناح إطلالة بانورامية: 53 متر مربع، سرير واحد كينج (سرير دبل كبير)، '
+                               'إطلالة بانورامية على البحر. تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. فيها '
+                               'ركنة جلوس منفصلة. بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Family Suite',
+             'name_ar': 'عائلية جناح',
+             'view': 'Panoramic Sea View',
+             'bed': '1 King Bed',
+             'size_sqm': 60.0,
+             'max_adults': 3,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Family Suite is a family suite in the luxury beachfront resort portfolio. The '
+                            '60 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It accommodates up '
+                            'to 3 adults and 1 children (4 guests total), with a panoramic sea view. The '
+                            'room includes a separate living area. Pool access, where offered, is through '
+                            'the linked facility or room feature. Layout, views, and amenities should be '
+                            'confirmed directly with the hotel.',
+             'description_ar': 'عائلية جناح: 60 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة بانورامية '
+                               'على البحر. تتسع لحد 3 بالغين و1 أطفال. فيها بلكونة. فيها ركنة جلوس منفصلة. '
+                               'بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Presidential Suite',
+             'name_ar': 'جناح رئاسي',
+             'view': 'Sea View',
+             'bed': '1 King Bed',
+             'size_sqm': 94.0,
+             'max_adults': 3,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Presidential Suite is a presidential suite in the luxury beachfront resort '
+                            'portfolio. The 94 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 3 adults and 1 children (4 guests total), with a sea view. '
+                            'The room includes a separate living area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'جناح رئاسي: 94 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة بحرية (ع '
+                               'البحر). تتسع لحد 3 بالغين و1 أطفال. فيها بلكونة. فيها ركنة جلوس منفصلة. '
+                               'بيانات تجريبية للمشروع.',
+             'units': 2},
+            {'name': 'Royal Suite',
+             'name_ar': 'جناح ملكي',
+             'view': 'Panoramic Sea View',
+             'bed': '1 King Bed',
+             'size_sqm': 90.0,
+             'max_adults': 3,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Royal Suite is a royal suite in the luxury beachfront resort portfolio. The 90 '
+                            'm² layout has 1 bedroom and 1 bathroom, with 1 king bed. It accommodates up to '
+                            '3 adults and 1 children (4 guests total), with a panoramic sea view. The room '
+                            'includes a separate living area. Pool access, where offered, is through the '
+                            'linked facility or room feature. Layout, views, and amenities should be '
+                            'confirmed directly with the hotel.',
+             'description_ar': 'جناح ملكي: 90 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة بانورامية على '
+                               'البحر. تتسع لحد 3 بالغين و1 أطفال. فيها بلكونة. فيها ركنة جلوس منفصلة. '
+                               'بيانات تجريبية للمشروع.',
+             'units': 2},
+            {'name': 'Club Junior Suite',
+             'name_ar': 'كلوب جناح جونيور',
+             'view': 'Sea View',
+             'bed': '1 King Bed',
+             'size_sqm': 62.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': False,
+             'description': 'Club Junior Suite is a junior suite suite in the luxury beachfront resort '
+                            'portfolio. The 62 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a sea view. '
+                            'The room includes a separate living area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'كلوب جناح جونيور: 62 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة بحرية '
+                               '(ع البحر). تتسع لحد 2 بالغين و1 أطفال. فيها ركنة جلوس منفصلة. بيانات تجريبية '
+                               'للمشروع.',
+             'units': 8},
+            {'name': 'One Bedroom Suite',
+             'name_ar': 'غرفة نوم واحدة جناح',
+             'view': 'Garden View',
+             'bed': '1 King Bed',
+             'size_sqm': 62.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': False,
+             'description': 'One Bedroom Suite is a suite suite in the luxury beachfront resort portfolio. '
+                            'The 62 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It accommodates '
+                            'up to 2 adults and 1 children (3 guests total), with a garden view. The room '
+                            'includes a separate living area. Pool access, where offered, is through the '
+                            'linked facility or room feature. Layout, views, and amenities should be '
+                            'confirmed directly with the hotel.',
+             'description_ar': 'غرفة نوم واحدة جناح: 62 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة على '
+                               'الحديقة. تتسع لحد 2 بالغين و1 أطفال. فيها ركنة جلوس منفصلة. بيانات تجريبية '
+                               'للمشروع.',
+             'units': 8},
+            {'name': 'Two Bedroom Suite',
+             'name_ar': 'غرفتين نوم جناح',
+             'view': 'Garden View',
+             'bed': '1 King Bed in Main Bedroom and Twin Beds in Second Bedroom',
+             'size_sqm': 72.0,
+             'max_adults': 4,
+             'max_children': 2,
+             'balcony': False,
+             'description': 'Two Bedroom Suite is a suite suite in the luxury beachfront resort portfolio. '
+                            'The 72 m² layout has 2 bedrooms and 2 bathrooms, with 1 king bed in main '
+                            'bedroom and twin beds in second bedroom. It accommodates up to 4 adults and 2 '
+                            'children (6 guests total), with a garden view. The room includes a separate '
+                            'living area and a dining area with a kitchenette. Pool access, where offered, '
+                            'is through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'غرفتين نوم جناح: 72 متر مربع، سرير كينج في غرفة النوم الرئيسية وسريرين في '
+                               'الغرف الإضافية، إطلالة على الحديقة. تتسع لحد 4 بالغين و2 أطفال. فيها ركنة '
+                               'جلوس منفصلة. بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Studio',
+             'name_ar': 'ستوديو',
+             'view': 'Pool View',
+             'bed': '1 King Bed',
+             'size_sqm': 56.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Studio is a deluxe suite in the luxury beachfront resort portfolio. The 56 m² '
+                            'layout has 1 bedroom and 1 bathroom, with 1 king bed. It accommodates up to 2 '
+                            'adults and 1 children (3 guests total), with a pool view. The room includes a '
+                            'separate living area. Pool access, where offered, is through the linked '
+                            'facility or room feature. Layout, views, and amenities should be confirmed '
+                            'directly with the hotel.',
+             'description_ar': 'ستوديو: 56 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة على المسبح. تتسع '
+                               'لحد 2 بالغين و1 أطفال. فيها بلكونة. فيها ركنة جلوس منفصلة. بيانات تجريبية '
+                               'للمشروع.',
+             'units': 25},
+            {'name': 'Superior Room Sea View Twin Beds',
+             'name_ar': 'سوبيريور غرفة سريرين منفصلين إطلالة على البحر',
+             'view': 'Sea View',
+             'bed': '2 Twin Beds',
+             'size_sqm': 38.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Superior Room Sea View Twin Beds is a superior room in the luxury beachfront '
+                            'resort portfolio. The 38 m² layout has 1 bedroom and 1 bathroom, with 2 twin '
+                            'beds. It accommodates up to 2 adults and 1 children (3 guests total), with a '
+                            'sea view. Layout, views, and amenities should be confirmed directly with the '
+                            'hotel.',
+             'description_ar': 'سوبيريور غرفة سريرين منفصلين: 38 متر مربع، سريرين منفصلين، إطلالة على البحر. '
+                               'تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Premium Room Pool View Twin Beds',
+             'name_ar': 'بريميوم غرفة سريرين منفصلين إطلالة على المسبح',
+             'view': 'Pool View',
+             'bed': '2 Twin Beds',
+             'size_sqm': 42.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Premium Room Pool View Twin Beds is a premium room in the luxury beachfront '
+                            'resort portfolio. The 42 m² layout has 1 bedroom and 1 bathroom, with 2 twin '
+                            'beds. It accommodates up to 2 adults and 1 children (3 guests total), with a '
+                            'pool view. Layout, views, and amenities should be confirmed directly with the '
+                            'hotel.',
+             'description_ar': 'بريميوم غرفة سريرين منفصلين: 42 متر مربع، سريرين منفصلين، إطلالة على المسبح. '
+                               'تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Standard Room Pool View Twin Beds',
+             'name_ar': 'ستاندرد غرفة سريرين منفصلين إطلالة على المسبح',
+             'view': 'Pool View',
+             'bed': '2 Twin Beds',
+             'size_sqm': 35.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Standard Room Pool View Twin Beds is a standard room in the luxury beachfront '
+                            'resort portfolio. The 35 m² layout has 1 bedroom and 1 bathroom, with 2 twin '
+                            'beds. It accommodates up to 2 adults and 1 children (3 guests total), with a '
+                            'pool view. Layout, views, and amenities should be confirmed directly with the '
+                            'hotel.',
+             'description_ar': 'ستاندرد غرفة سريرين منفصلين: 35 متر مربع، سريرين منفصلين، إطلالة على المسبح. '
+                               'تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 25}],
+  'faqs': [('en',
+            'rooms',
+            'Which room types can I compare?',
+            'I can compare the room categories, occupancy, layout, outlook, and registered amenities shown '
+            'for this property.'),
+           ('en',
+            'family',
+            'Which rooms suit a family?',
+            'Room suitability depends on the registered adult and child capacity. Share your party size and '
+            'I can narrow the options.'),
+           ('en',
+            'rates',
+            'What is included in the rate?',
+            'Inclusions depend on the selected rate plan. The plan lists its meal basis, included services, '
+            'and conditions.'),
+           ('en',
+            'availability',
+            'Can you check availability?',
+            'Yes. Please share your check-in and check-out dates, number of adults, children, and rooms '
+            'required.'),
+           ('en',
+            'policies',
+            'What time is check-in?',
+            'The listed check-in time is indicative; please confirm current arrangements with the hotel.'),
+           ('en',
+            'facilities',
+            'What facilities are available?',
+            'Facilities vary by property. I can share the facilities linked to the hotel you select.'),
+           ('en',
+            'dining',
+            'Do I need to reserve a restaurant?',
+            'Reservation conditions vary by venue and are shown with each restaurant where specified.'),
+           ('en',
+            'offers',
+            'Can an offer be combined with another offer?',
+            'Combination rules are shown on each offer when the hotel has supplied them.'),
+           ('en',
+            'contact',
+            'Can you give me the official hotel contact?',
+            'Official contact details are not yet confirmed. Please use a contact channel published by the '
+            'hotel.'),
+           ('en',
+            'transport',
+            'Can you arrange airport transportation?',
+            'Transport options depend on the selected property. Service information is indicative and should '
+            'be confirmed with the hotel.'),
+           ('ar',
+            'rooms',
+            'ما أنواع الغرف التي يمكنني مقارنتها؟',
+            'يمكنني مقارنة فئات الغرف والسعة والتصميم والإطلالة والميزات المسجلة لهذا الفندق.'),
+           ('ar',
+            'family',
+            'ما الغرف المناسبة للعائلات؟',
+            'تعتمد ملاءمة الغرفة على السعة المسجلة للبالغين والأطفال. اذكر عدد أفراد مجموعتك لأساعدك في '
+            'تحديد الخيارات.'),
+           ('ar',
+            'rates',
+            'ما الذي يشمله السعر؟',
+            'تختلف المزايا حسب خطة السعر. توضح الخطة نوع الوجبات والخدمات المشمولة والشروط.'),
+           ('ar',
+            'availability',
+            'هل يمكنكم التحقق من التوافر؟',
+            'نعم. أرسل تاريخي الوصول والمغادرة وعدد البالغين والأطفال والغرف المطلوبة.'),
+           ('ar',
+            'policies',
+            'ما موعد تسجيل الوصول؟',
+            'موعد تسجيل الوصول المدرج إرشادي؛ يُرجى تأكيد الترتيبات الحالية مع الفندق.'),
+           ('ar',
+            'facilities',
+            'ما المرافق المتاحة؟',
+            'تختلف المرافق حسب الفندق. يمكنني عرض المرافق المرتبطة بالفرع الذي تختاره.'),
+           ('ar',
+            'dining',
+            'هل أحتاج إلى حجز المطعم؟',
+            'تختلف شروط الحجز حسب المطعم، وتظهر عند توفرها في معلومات كل مطعم.'),
+           ('ar',
+            'offers',
+            'هل يمكن الجمع بين عرضين؟',
+            'تُعرض قواعد الجمع ضمن كل عرض عندما تكون مسجلة لدى الفندق.'),
+           ('ar',
+            'contact',
+            'هل يمكنكم تزويدي بجهة الاتصال الرسمية؟',
+            'بيانات الاتصال الرسمية غير مؤكدة بعد. يُرجى استخدام وسيلة اتصال منشورة من الفندق.'),
+           ('ar',
+            'transport',
+            'هل يمكن ترتيب النقل من المطار؟',
+            'تختلف خيارات النقل حسب الفندق. معلومات الخدمة إرشادية ويجب تأكيدها مع الفندق.'),
+           ('en',
+            'cleanliness',
+            'How clean is the hotel?',
+            'Rixos Premium Alamein is rated 9.6 out of 10 for cleanliness (sample guest rating, not an '
+            'official score). Rooms are cleaned every day and linens and towels are changed on request or '
+            'every 3 days. Bathrooms and high-touch surfaces are disinfected at each service. Pools and the '
+            'beach area are cleaned and checked every day, and restaurants follow food-safety rules with '
+            'daily checks.'),
+           ('en',
+            'cleanliness',
+            'How often are the rooms cleaned?',
+            'Rooms are cleaned every day. Fresh towels and linen are provided on request, and linen is '
+            'changed every 3 days.'),
+           ('en',
+            'services',
+            'What services and facilities are available?',
+            'Rixos Premium Alamein offers: Airport Transfers, Babysitting Service, Beach Club, Business '
+            "Centre, Children's Pool, Concierge Desk, Daily Housekeeping, Doctor on Call, Evening "
+            "Entertainment, Fitness Centre, Free Wi-Fi, Gift Shop, Guest Parking, In-Room Dining, Kids' "
+            'Club, Laundry Service, Private Beach, Restaurants and Bars, Spa and Wellness Centre, Sports '
+            'Courts, Swimming Pools, Water Sports Centre.'),
+           ('en',
+            'views',
+            'Which room views are available?',
+            'Rixos Premium Alamein has rooms with these views: Beachfront, Garden View, Panoramic Sea View, '
+            'Pool View, Sea View. Ask me about a specific view and I will list the rooms.'),
+           ('en',
+            'views',
+            'Do you have sea view rooms?',
+            'Yes. Sea view rooms: Premium Room Panoramic View, Club Superior Room, Chalet Beach Front, '
+            'Deluxe Suite, Premium Suite Panoramic View, Family Suite, Presidential Suite, Royal Suite, Club '
+            'Junior Suite.'),
+           ('en',
+            'views',
+            'Do you have garden view rooms?',
+            'Yes. Garden view rooms: Deluxe Room Twin Beds, One Bedroom Suite, Two Bedroom Suite.'),
+           ('en',
+            'views',
+            'Do you have pool view rooms?',
+            'Yes. Pool view rooms: Deluxe Room King Bed, Junior Suite, Studio.'),
+           ('en',
+            'location',
+            'Where is the hotel?',
+            'Rixos Premium Alamein is in New Alamein (New Alamein beachfront, North Coast).'),
+           ('en',
+            'best_for',
+            'Who is this hotel best for?',
+            'Rixos Premium Alamein suits families and summer beach holidays.'),
+           ('en', 'wifi', 'Is Wi-Fi free?', 'Yes. Free Wi-Fi is available in rooms and public areas.'),
+           ('en',
+            'beach',
+            'Is there a beach?',
+            'Yes. Rixos Premium Alamein has a beach area with loungers; some services like water sports cost '
+            'extra.'),
+           ('en', 'pool', 'Does the hotel have a swimming pool?', "Yes. There is also a children's pool."),
+           ('en',
+            'kids',
+            'Is the hotel good for children?',
+            "Yes. There is a kids club and a children's pool."),
+           ('en', 'spa', 'Is there a spa or gym?', 'Yes. Spa and wellness centre. Fitness centre.'),
+           ('en',
+            'dining',
+            'What restaurants are there?',
+            'Restaurants: Salt & Shore (Mediterranean), Olive Grove (Italian), Blue Waters Grill (Seafood), '
+            'Dune Lounge (Light bites and refreshments), The Market (International).'),
+           ('en',
+            'transport',
+            'Do you offer airport transfer?',
+            'Yes, airport transfer can be arranged for an extra charge.'),
+           ('en', 'parking', 'Is there parking?', 'Yes, guest parking is available.'),
+           ('en', 'medical', 'Is there a doctor?', 'A doctor is on call 24 hours.'),
+           ('en',
+            'sample',
+            'Is this official Rixos information?',
+            'No. This is sample data made for a demo project, not official Rixos information.'),
+           ('ar',
+            'cleanliness',
+            'النظافة عندكم عاملة إزاي؟',
+            'تقييم النظافة في Rixos Premium Alamein حوالي 9.6 من 10 (تقييم تجريبي مش رسمي). الغرف بتتنضف كل '
+            'يوم، والفوط والمفروشات بتتغير حسب الطلب أو كل 3 أيام، والحمامات والأسطح بتتعقم، والمسابح '
+            'والشاطئ بيتنضفوا ويتراجعوا كل يوم.'),
+           ('ar',
+            'cleanliness',
+            'الغرف بتتنضف كام مرة؟',
+            'الغرف بتتنضف كل يوم، ولو عايز فوط جديدة في أي وقت اطلبها من الاستقبال.'),
+           ('ar',
+            'services',
+            'ايه الخدمات والمرافق المتاحة؟',
+            'في Rixos Premium Alamein متاح: بيتش كلوب، بيزنس سنتر، ترفيه ليلي، توصيل من وإلى المطار، جيم، '
+            'خدمة غرف، دكتور تحت الطلب، رعاية أطفال، ركن سيارات، رياضات مائية، سبا، شاطئ خاص، كونسيرج، محل '
+            'هدايا، مسابح، مسبح أطفال، مطاعم وبارات، مغسلة، ملاعب، نادي أطفال، نظافة يومية للغرف، واي فاي '
+            'مجاني.'),
+           ('ar',
+            'views',
+            'ايه الاطلالات المتاحة للغرف؟',
+            'في Rixos Premium Alamein فيه غرف بإطلالات: إطلالة بانورامية على البحر، إطلالة بحرية (ع البحر)، '
+            'إطلالة على الحديقة، إطلالة على المسبح، على البحر مباشرة. اسألني عن إطلالة معينة وأقولك الغرف.'),
+           ('ar',
+            'views',
+            'فيه غرف ع البحر؟',
+            'ايوه، غرف إطلالة بحرية: بريميوم غرفة إطلالة بانورامية، كلوب سوبيريور غرفة، شاليه على الشاطئ، '
+            'ديلوكس جناح، بريميوم جناح إطلالة بانورامية، عائلية جناح، جناح رئاسي، جناح ملكي، كلوب جناح '
+            'جونيور.'),
+           ('ar',
+            'views',
+            'فيه غرف اطلالة حديقة؟',
+            'ايوه، غرف إطلالة حديقة: ديلوكس غرفة سريرين منفصلين، غرفة نوم واحدة جناح، غرفتين نوم جناح.'),
+           ('ar',
+            'views',
+            'فيه غرف اطلالة مسبح؟',
+            'ايوه، غرف إطلالة مسبح: ديلوكس غرفة سرير كينج، جناح جونيور، ستوديو.'),
+           ('ar',
+            'location',
+            'الفندق فين؟',
+            'Rixos Premium Alamein في العلمين الجديدة (واجهة العلمين الجديدة البحرية، الساحل الشمالي).'),
+           ('ar',
+            'best_for',
+            'الفندق ده مناسب لمين؟',
+            'Rixos Premium Alamein مناسب لـ العائلات وإجازات الصيف على الساحل.'),
+           ('ar', 'wifi', 'الواي فاي مجاني؟', 'ايوه، الواي فاي مجاني في الغرف والأماكن العامة.'),
+           ('ar',
+            'beach',
+            'فيه شاطئ؟',
+            'ايوه، فيه شاطئ بشماسي وكراسي، وبعض الأنشطة زي الرياضات المائية بمصاريف إضافية.'),
+           ('ar', 'pool', 'فيه مسبح؟', 'ايوه، فيه مسابح ومسبح للأطفال.'),
+           ('ar', 'kids', 'الفندق مناسب للأطفال؟', 'ايوه، فيه نادي أطفال ومسبح للأطفال.'),
+           ('ar', 'spa', 'فيه سبا أو جيم؟', 'ايوه، سبا ومركز صحي. وجيم.'),
+           ('ar',
+            'dining',
+            'ايه المطاعم الموجودة؟',
+            'المطاعم: Salt & Shore، Olive Grove، Blue Waters Grill، Dune Lounge، The Market.'),
+           ('ar', 'transport', 'فيه توصيل من المطار؟', 'ايوه، ممكن ترتيب توصيل من المطار بمصاريف إضافية.'),
+           ('ar', 'parking', 'فيه جراج؟', 'ايوه، فيه ركن سيارات للنزلاء.'),
+           ('ar', 'medical', 'فيه دكتور؟', 'ايوه، دكتور تحت الطلب 24 ساعة.'),
+           ('ar',
+            'sample',
+            'دي معلومات رسمية من ريكسوس؟',
+            'لا، دي بيانات تجريبية معمولة لمشروع تجريبي، مش معلومات رسمية من ريكسوس.')]},
+ {'name': 'Rixos Premium Seagate',
+  'data_status': 'SAMPLE',
+  'cleanliness_score': 9.4,
+  'profile': {'description': 'A family-oriented resort concept in Nabq Bay, Sharm El Sheikh, with a broad '
+                             'room mix, pool areas, children’s activities, water-based recreation, and a '
+                             'range of dining styles.',
+              'category': 'Luxury family beach resort',
+              'star_rating': 5,
+              'highlights': ['Nabq Bay setting',
+                             'Family accommodation',
+                             'Pool and water recreation',
+                             'Multiple dining styles',
+                             'Cleanliness rating 9.4/10 (sample)',
+                             'Views: Garden View, Pool View, Sea View'],
+              'check_in': '15:00',
+              'check_out': '12:00',
+              'reception_hours': '24-hour reception',
+              'accessibility': 'Accessibility information is listed for selected accommodation; confirm the '
+                               'route and room before travel.',
+              'services_text': 'Services at Rixos Premium Seagate: Airport Transfers, Babysitting Service, '
+                               "Beach Club, Business Centre, Children's Pool, Concierge Desk, Conference "
+                               'Facilities, Daily Housekeeping, Diving and Snorkelling Centre, Doctor on '
+                               'Call, Evening Entertainment, Fitness Centre, Free Wi-Fi, Gift Shop, Guest '
+                               "Parking, In-Room Dining, Kids' Club, Laundry Service, Private Beach, Resort "
+                               'Shuttle, Restaurants and Bars, Spa and Wellness Centre, Sports Courts, '
+                               'Swimming Pools, Water Park, Water Sports Centre. Cleanliness rating '
+                               '(sample): 9.4/10. 24-hour reception. Location: Nabq Bay, Sharm El Sheikh. '
+                               'Best for families with children and water-park fans. Room views available: '
+                               'Garden View, Pool View, Sea View.',
+              'website': None},
+  'services': [{'code': 'PRIVATE_BEACH',
+                'description': 'Indicative private beach service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '08:00-20:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SWIMMING_POOL',
+                'description': 'Indicative swimming pools service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '08:00-20:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'RESTAURANT',
+                'description': 'Indicative restaurants and bars service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SPA',
+                'description': 'Indicative spa and wellness centre service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': True,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'GYM',
+                'description': 'Indicative fitness centre service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'KIDS_CLUB',
+                'description': "Indicative kids' club service; operating arrangements vary seasonally.",
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'WATER_SPORTS',
+                'description': 'Indicative water sports centre service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': True,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'CONFERENCE_FACILITIES',
+                'description': None,
+                'location': None,
+                'hours': None,
+                'reservation_required': None,
+                'extra_charge': None,
+                'available': True},
+               {'code': 'PARKING',
+                'description': 'Indicative guest parking service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'KIDS_POOL',
+                'description': "Indicative children's pool service; operating arrangements vary seasonally.",
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '08:00-20:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'BEACH_CLUB',
+                'description': 'Indicative beach club service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '08:00-20:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'AQUA_PARK',
+                'description': 'Indicative water park service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'ROOM_SERVICE',
+                'description': 'Indicative in-room dining service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'CONCIERGE',
+                'description': 'Indicative concierge desk service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'LAUNDRY',
+                'description': 'Indicative laundry service service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'AIRPORT_TRANSFER',
+                'description': 'Indicative airport transfers service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'ENTERTAINMENT',
+                'description': 'Indicative evening entertainment service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SHUTTLE',
+                'description': 'Indicative resort shuttle service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SPORTS_COURTS',
+                'description': 'Indicative sports courts service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'WIFI_HOTEL',
+                'description': 'Free Wi-Fi in rooms and public areas.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '24 hours'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'HOUSEKEEPING',
+                'description': 'Daily room cleaning, fresh towels, and evening turndown on request.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'MEDICAL',
+                'description': 'Doctor on call and first-aid support, 24 hours.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '24 hours'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SHOP',
+                'description': 'Souvenirs, beachwear, and daily essentials.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'BUSINESS_CENTER',
+                'description': 'Printing, copying, and work space for guests.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'BABYSITTING',
+                'description': 'Babysitting on request with advance booking; extra charge.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': True,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'DIVING_CENTER',
+                'description': 'Red Sea diving and snorkelling trips with instructors; extra charge.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': True,
+                'extra_charge': True,
+                'available': True}],
+  'restaurants': [{'name': 'Turquoise Kitchen',
+                   'type': 'Buffet',
+                   'cuisine': 'International',
+                   'description': 'Turquoise Kitchen is a buffet venue at Rixos Premium Seagate, serving '
+                                  'international in a relaxed resort setting. Menu, service times, and '
+                                  'inclusion in meal plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['BREAKFAST', 'DINNER'],
+                   'reservation_required': False,
+                   'extra_charge': False,
+                   'dress_code': 'Resort-smart attire'},
+                  {'name': 'Sakura Pavilion',
+                   'type': 'À La Carte',
+                   'cuisine': 'Japanese-inspired',
+                   'description': 'Sakura Pavilion is a à la carte venue at Rixos Premium Seagate, serving '
+                                  'japanese-inspired in a relaxed resort setting. Menu, service times, and '
+                                  'inclusion in meal plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['DINNER'],
+                   'reservation_required': True,
+                   'extra_charge': True,
+                   'dress_code': 'Resort-smart attire'},
+                  {'name': 'Anatolia Table',
+                   'type': 'À La Carte',
+                   'cuisine': 'Turkish',
+                   'description': 'Anatolia Table is a à la carte venue at Rixos Premium Seagate, serving '
+                                  'turkish in a relaxed resort setting. Menu, service times, and inclusion '
+                                  'in meal plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['DINNER'],
+                   'reservation_required': True,
+                   'extra_charge': True,
+                   'dress_code': 'Resort-smart attire'},
+                  {'name': 'Citrus Beach Grill',
+                   'type': 'Beach Grill',
+                   'cuisine': 'Mediterranean grill',
+                   'description': 'Citrus Beach Grill is a beach grill venue at Rixos Premium Seagate, '
+                                  'serving mediterranean grill in a relaxed resort setting. Menu, service '
+                                  'times, and inclusion in meal plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['DINNER'],
+                   'reservation_required': False,
+                   'extra_charge': True,
+                   'dress_code': 'Resort-smart attire'},
+                  {'name': 'Nabq Lounge',
+                   'type': 'Lounge',
+                   'cuisine': 'Drinks and light snacks',
+                   'description': 'Nabq Lounge is a lounge venue at Rixos Premium Seagate, serving drinks '
+                                  'and light snacks in a relaxed resort setting. Menu, service times, and '
+                                  'inclusion in meal plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['DINNER'],
+                   'reservation_required': False,
+                   'extra_charge': True,
+                   'dress_code': 'Resort-smart attire'}],
+  'policies': [{'type': 'CHECK_IN',
+                'title': 'Arrival and departure',
+                'description': 'Check-in begins at 15:00 and check-out is by 12:00. Early arrival and late '
+                               'departure are subject to availability and may carry a charge.',
+                'conditions': {'check_in': '15:00', 'check_out': '12:00'}},
+               {'type': 'CANCELLATION',
+                'title': 'Cancellation',
+                'description': 'Flexible-rate bookings may be cancelled without charge until seven days '
+                               'before arrival. Later cancellation may incur a one-night charge; the booked '
+                               'rate terms take precedence.',
+                'conditions': {'late_fee': 'one night',
+                               'rate_plan_overrides': True,
+                               'free_cancellation_until_days': 7}},
+               {'type': 'MODIFICATION',
+                'title': 'Reservation changes',
+                'description': 'Reservation changes are subject to availability and the conditions of the '
+                               'selected rate. A change may alter the nightly price.',
+                'conditions': {'subject_to_availability': True}},
+               {'type': 'CHILDREN',
+                'title': 'Children and occupancy',
+                'description': 'Children are welcome. Maximum occupancy and child capacity vary by room '
+                               'type; each room category has its own listed capacity.',
+                'conditions': {'capacity_source': 'room_type'}},
+               {'type': 'EXTRA_BED',
+                'title': 'Extra beds and baby cots',
+                'description': 'Extra-bed and cot requests must be made in advance and are subject to room '
+                               'layout, availability, and any applicable charge.',
+                'conditions': {'pre_request': True}},
+               {'type': 'PETS',
+                'title': 'Pets',
+                'description': 'Pets are not accommodated, except where applicable law requires otherwise. '
+                               'Confirm service-animal arrangements directly with the hotel.',
+                'conditions': {'pets_allowed': False, 'service_animal_confirmation': True}},
+               {'type': 'SMOKING',
+                'title': 'Smoking',
+                'description': 'Guest rooms are non-smoking. Smoking is permitted only in designated outdoor '
+                               'areas where provided.',
+                'conditions': {'guest_rooms_smoking': False}},
+               {'type': 'DEPOSIT',
+                'title': 'Deposit and payment',
+                'description': 'A payment card may be requested to guarantee the stay, and a '
+                               'pre-authorisation may be taken at arrival. Actual requirements depend on the '
+                               'selected rate.',
+                'conditions': {'pre_authorisation': True, 'rate_plan_overrides': True}},
+               {'type': 'IDENTIFICATION',
+                'title': 'Guest identification',
+                'description': 'Each adult guest should present valid identification at check-in. '
+                               'Requirements for international guests may differ.',
+                'conditions': {'adult_identification': True}},
+               {'type': 'POOL',
+                'title': 'Pool and beach safety',
+                'description': 'Children must be supervised by a responsible adult in pool and beach areas. '
+                               'Facility hours and seasonal access are subject to posted notices.',
+                'conditions': {'children_supervision': True}},
+               {'type': 'DRESS_CODE',
+                'title': 'Restaurant dress',
+                'description': 'Resort-smart attire is requested in evening à la carte venues; swimwear is '
+                               'not suitable in indoor dining rooms.',
+                'conditions': {'evening_venues': 'resort-smart'}},
+               {'type': 'ACCESSIBILITY',
+                'title': 'Accessibility requests',
+                'description': 'Accessibility needs should be shared before arrival so the hotel can confirm '
+                               'the most suitable route, room, and assistance.',
+                'conditions': {'advance_notice_recommended': True}},
+               {'type': 'CLEANLINESS',
+                'title': 'Cleanliness and housekeeping',
+                'description': 'Rixos Premium Seagate is rated 9.4 out of 10 for cleanliness (sample guest '
+                               'rating, not an official score). Rooms are cleaned every day and linens and '
+                               'towels are changed on request or every 3 days. Bathrooms and high-touch '
+                               'surfaces are disinfected at each service. Pools and the beach area are '
+                               'cleaned and checked every day, and restaurants follow food-safety rules with '
+                               'daily checks.',
+                'conditions': {'scale': 10, 'sample': True, 'cleanliness_score': 9.4}},
+               {'type': 'HYGIENE',
+                'title': 'Hygiene and safety',
+                'description': 'Hand sanitiser is available in public areas. Water and ice are treated. Pool '
+                               'water is tested several times a day. Staff follow daily hygiene checklists. '
+                               '(Sample data.)',
+                'conditions': {'pool_water_checks_per_day': 3}}],
+  'rooms': [{'name': 'Superior Room Garden View',
+             'name_ar': 'سوبيريور غرفة إطلالة على الحديقة',
+             'view': 'Garden View',
+             'bed': '1 King Bed',
+             'size_sqm': 38.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Superior Room Garden View is a superior room in the luxury family beach resort '
+                            'portfolio. The 38 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a garden '
+                            'view. The room includes an open sleeping and sitting area. Pool access, where '
+                            'offered, is through the linked facility or room feature. Layout, views, and '
+                            'amenities should be confirmed directly with the hotel.',
+             'description_ar': 'سوبيريور غرفة إطلالة على الحديقة: 38 متر مربع، سرير واحد كينج (سرير دبل '
+                               'كبير)، إطلالة على الحديقة. تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات '
+                               'تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Deluxe Room Sea View',
+             'name_ar': 'ديلوكس غرفة إطلالة بحرية',
+             'view': 'Sea View',
+             'bed': '1 King Bed',
+             'size_sqm': 36.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': False,
+             'description': 'Deluxe Room Sea View is a deluxe room in the luxury family beach resort '
+                            'portfolio. The 36 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a sea view. '
+                            'The room includes an open sleeping and sitting area. Pool access, where '
+                            'offered, is through the linked facility or room feature. Layout, views, and '
+                            'amenities should be confirmed directly with the hotel.',
+             'description_ar': 'ديلوكس غرفة إطلالة بحرية: 36 متر مربع، سرير واحد كينج (سرير دبل كبير)، '
+                               'إطلالة بحرية (ع البحر). تتسع لحد 2 بالغين و1 أطفال. بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Premium Room Pool View',
+             'name_ar': 'بريميوم غرفة إطلالة على المسبح',
+             'view': 'Pool View',
+             'bed': '1 King Bed',
+             'size_sqm': 38.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Premium Room Pool View is a premium room in the luxury family beach resort '
+                            'portfolio. The 38 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a pool view. '
+                            'The room includes an open sleeping and sitting area. Pool access, where '
+                            'offered, is through the linked facility or room feature. Layout, views, and '
+                            'amenities should be confirmed directly with the hotel.',
+             'description_ar': 'بريميوم غرفة إطلالة على المسبح: 38 متر مربع، سرير واحد كينج (سرير دبل كبير)، '
+                               'إطلالة على المسبح. تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية '
+                               'للمشروع.',
+             'units': 25},
+            {'name': 'Family Room Garden View',
+             'name_ar': 'عائلية غرفة إطلالة على الحديقة',
+             'view': 'Garden View',
+             'bed': '1 King Bed',
+             'size_sqm': 34.0,
+             'max_adults': 3,
+             'max_children': 1,
+             'balcony': False,
+             'description': 'Family Room Garden View is a family room in the luxury family beach resort '
+                            'portfolio. The 34 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 3 adults and 1 children (4 guests total), with a garden '
+                            'view. The room includes an open sleeping and sitting area. Pool access, where '
+                            'offered, is through the linked facility or room feature. Layout, views, and '
+                            'amenities should be confirmed directly with the hotel.',
+             'description_ar': 'عائلية غرفة إطلالة على الحديقة: 34 متر مربع، سرير واحد كينج (سرير دبل كبير)، '
+                               'إطلالة على الحديقة. تتسع لحد 3 بالغين و1 أطفال. بيانات تجريبية للمشروع.',
+             'units': 30},
+            {'name': 'Junior Suite Sea View',
+             'name_ar': 'جناح جونيور إطلالة بحرية',
+             'view': 'Sea View',
+             'bed': '1 King Bed',
+             'size_sqm': 52.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Junior Suite Sea View is a junior suite suite in the luxury family beach resort '
+                            'portfolio. The 52 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a sea view. '
+                            'The room includes a separate living area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'جناح جونيور إطلالة بحرية: 52 متر مربع، سرير واحد كينج (سرير دبل كبير)، '
+                               'إطلالة بحرية (ع البحر). تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. فيها ركنة '
+                               'جلوس منفصلة. بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'One Bedroom Family Suite',
+             'name_ar': 'غرفة نوم واحدة عائلية جناح',
+             'view': 'Sea View',
+             'bed': '1 King Bed',
+             'size_sqm': 53.0,
+             'max_adults': 3,
+             'max_children': 1,
+             'balcony': False,
+             'description': 'One Bedroom Family Suite is a family suite in the luxury family beach resort '
+                            'portfolio. The 53 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 3 adults and 1 children (4 guests total), with a sea view. '
+                            'The room includes a separate living area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'غرفة نوم واحدة عائلية جناح: 53 متر مربع، سرير واحد كينج (سرير دبل كبير)، '
+                               'إطلالة بحرية (ع البحر). تتسع لحد 3 بالغين و1 أطفال. فيها ركنة جلوس منفصلة. '
+                               'بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Swim-Up Junior Suite',
+             'name_ar': 'سويم أب جناح جونيور',
+             'view': 'Pool View',
+             'bed': '1 King Bed',
+             'size_sqm': 57.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': False,
+             'description': 'Swim-Up Junior Suite is a junior suite suite in the luxury family beach resort '
+                            'portfolio. The 57 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a pool view. '
+                            'The room includes a separate living area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'سويم أب جناح جونيور: 57 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة على '
+                               'المسبح. تتسع لحد 2 بالغين و1 أطفال. فيها تراس. فيها ركنة جلوس منفصلة. بيانات '
+                               'تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Two Bedroom Family Suite',
+             'name_ar': 'غرفتين نوم عائلية جناح',
+             'view': 'Garden View',
+             'bed': '1 King Bed in Main Bedroom and Twin Beds in Second Bedroom',
+             'size_sqm': 72.0,
+             'max_adults': 5,
+             'max_children': 2,
+             'balcony': True,
+             'description': 'Two Bedroom Family Suite is a family suite in the luxury family beach resort '
+                            'portfolio. The 72 m² layout has 2 bedrooms and 2 bathrooms, with 1 king bed in '
+                            'main bedroom and twin beds in second bedroom. It accommodates up to 5 adults '
+                            'and 2 children (7 guests total), with a garden view. The room includes a '
+                            'separate living area and a dining area with a kitchenette. Pool access, where '
+                            'offered, is through the linked facility or room feature. Layout, views, and '
+                            'amenities should be confirmed directly with the hotel.',
+             'description_ar': 'غرفتين نوم عائلية جناح: 72 متر مربع، سرير كينج في غرفة النوم الرئيسية '
+                               'وسريرين في الغرف الإضافية، إطلالة على الحديقة. تتسع لحد 5 بالغين و2 أطفال. '
+                               'فيها بلكونة. فيها ركنة جلوس منفصلة. بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Superior Room Sea View Twin Beds',
+             'name_ar': 'سوبيريور غرفة سريرين منفصلين إطلالة على البحر',
+             'view': 'Sea View',
+             'bed': '2 Twin Beds',
+             'size_sqm': 38.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Superior Room Sea View Twin Beds is a superior room in the luxury beachfront '
+                            'resort portfolio. The 38 m² layout has 1 bedroom and 1 bathroom, with 2 twin '
+                            'beds. It accommodates up to 2 adults and 1 children (3 guests total), with a '
+                            'sea view. Layout, views, and amenities should be confirmed directly with the '
+                            'hotel.',
+             'description_ar': 'سوبيريور غرفة سريرين منفصلين: 38 متر مربع، سريرين منفصلين، إطلالة على البحر. '
+                               'تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Deluxe Room Pool View Twin Beds',
+             'name_ar': 'ديلوكس غرفة سريرين منفصلين إطلالة على المسبح',
+             'view': 'Pool View',
+             'bed': '2 Twin Beds',
+             'size_sqm': 40.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Deluxe Room Pool View Twin Beds is a deluxe room in the luxury beachfront '
+                            'resort portfolio. The 40 m² layout has 1 bedroom and 1 bathroom, with 2 twin '
+                            'beds. It accommodates up to 2 adults and 1 children (3 guests total), with a '
+                            'pool view. Layout, views, and amenities should be confirmed directly with the '
+                            'hotel.',
+             'description_ar': 'ديلوكس غرفة سريرين منفصلين: 40 متر مربع، سريرين منفصلين، إطلالة على المسبح. '
+                               'تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Standard Room Garden View Twin Beds',
+             'name_ar': 'ستاندرد غرفة سريرين منفصلين إطلالة على الحديقة',
+             'view': 'Garden View',
+             'bed': '2 Twin Beds',
+             'size_sqm': 35.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Standard Room Garden View Twin Beds is a standard room in the luxury beachfront '
+                            'resort portfolio. The 35 m² layout has 1 bedroom and 1 bathroom, with 2 twin '
+                            'beds. It accommodates up to 2 adults and 1 children (3 guests total), with a '
+                            'garden view. Layout, views, and amenities should be confirmed directly with the '
+                            'hotel.',
+             'description_ar': 'ستاندرد غرفة سريرين منفصلين: 35 متر مربع، سريرين منفصلين، إطلالة على '
+                               'الحديقة. تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Family Room Sea View Twin Beds',
+             'name_ar': 'غرفة عائلية سريرين منفصلين إطلالة على البحر',
+             'view': 'Sea View',
+             'bed': '2 Twin Beds',
+             'size_sqm': 46.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Family Room Sea View Twin Beds is a family room in the luxury beachfront resort '
+                            'portfolio. The 46 m² layout has 1 bedroom and 1 bathroom, with 2 twin beds. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a sea view. '
+                            'Layout, views, and amenities should be confirmed directly with the hotel.',
+             'description_ar': 'غرفة عائلية سريرين منفصلين: 46 متر مربع، سريرين منفصلين، إطلالة على البحر. '
+                               'تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 30}],
+  'faqs': [('en',
+            'rooms',
+            'Which room types can I compare?',
+            'I can compare the room categories, occupancy, layout, outlook, and registered amenities shown '
+            'for this property.'),
+           ('en',
+            'family',
+            'Which rooms suit a family?',
+            'Room suitability depends on the registered adult and child capacity. Share your party size and '
+            'I can narrow the options.'),
+           ('en',
+            'rates',
+            'What is included in the rate?',
+            'Inclusions depend on the selected rate plan. The plan lists its meal basis, included services, '
+            'and conditions.'),
+           ('en',
+            'availability',
+            'Can you check availability?',
+            'Yes. Please share your check-in and check-out dates, number of adults, children, and rooms '
+            'required.'),
+           ('en',
+            'policies',
+            'What time is check-in?',
+            'The listed check-in time is indicative; please confirm current arrangements with the hotel.'),
+           ('en',
+            'facilities',
+            'What facilities are available?',
+            'Facilities vary by property. I can share the facilities linked to the hotel you select.'),
+           ('en',
+            'dining',
+            'Do I need to reserve a restaurant?',
+            'Reservation conditions vary by venue and are shown with each restaurant where specified.'),
+           ('en',
+            'offers',
+            'Can an offer be combined with another offer?',
+            'Combination rules are shown on each offer when the hotel has supplied them.'),
+           ('en',
+            'contact',
+            'Can you give me the official hotel contact?',
+            'Official contact details are not yet confirmed. Please use a contact channel published by the '
+            'hotel.'),
+           ('en',
+            'transport',
+            'Can you arrange airport transportation?',
+            'Transport options depend on the selected property. Service information is indicative and should '
+            'be confirmed with the hotel.'),
+           ('ar',
+            'rooms',
+            'ما أنواع الغرف التي يمكنني مقارنتها؟',
+            'يمكنني مقارنة فئات الغرف والسعة والتصميم والإطلالة والميزات المسجلة لهذا الفندق.'),
+           ('ar',
+            'family',
+            'ما الغرف المناسبة للعائلات؟',
+            'تعتمد ملاءمة الغرفة على السعة المسجلة للبالغين والأطفال. اذكر عدد أفراد مجموعتك لأساعدك في '
+            'تحديد الخيارات.'),
+           ('ar',
+            'rates',
+            'ما الذي يشمله السعر؟',
+            'تختلف المزايا حسب خطة السعر. توضح الخطة نوع الوجبات والخدمات المشمولة والشروط.'),
+           ('ar',
+            'availability',
+            'هل يمكنكم التحقق من التوافر؟',
+            'نعم. أرسل تاريخي الوصول والمغادرة وعدد البالغين والأطفال والغرف المطلوبة.'),
+           ('ar',
+            'policies',
+            'ما موعد تسجيل الوصول؟',
+            'موعد تسجيل الوصول المدرج إرشادي؛ يُرجى تأكيد الترتيبات الحالية مع الفندق.'),
+           ('ar',
+            'facilities',
+            'ما المرافق المتاحة؟',
+            'تختلف المرافق حسب الفندق. يمكنني عرض المرافق المرتبطة بالفرع الذي تختاره.'),
+           ('ar',
+            'dining',
+            'هل أحتاج إلى حجز المطعم؟',
+            'تختلف شروط الحجز حسب المطعم، وتظهر عند توفرها في معلومات كل مطعم.'),
+           ('ar',
+            'offers',
+            'هل يمكن الجمع بين عرضين؟',
+            'تُعرض قواعد الجمع ضمن كل عرض عندما تكون مسجلة لدى الفندق.'),
+           ('ar',
+            'contact',
+            'هل يمكنكم تزويدي بجهة الاتصال الرسمية؟',
+            'بيانات الاتصال الرسمية غير مؤكدة بعد. يُرجى استخدام وسيلة اتصال منشورة من الفندق.'),
+           ('ar',
+            'transport',
+            'هل يمكن ترتيب النقل من المطار؟',
+            'تختلف خيارات النقل حسب الفندق. معلومات الخدمة إرشادية ويجب تأكيدها مع الفندق.'),
+           ('en',
+            'cleanliness',
+            'How clean is the hotel?',
+            'Rixos Premium Seagate is rated 9.4 out of 10 for cleanliness (sample guest rating, not an '
+            'official score). Rooms are cleaned every day and linens and towels are changed on request or '
+            'every 3 days. Bathrooms and high-touch surfaces are disinfected at each service. Pools and the '
+            'beach area are cleaned and checked every day, and restaurants follow food-safety rules with '
+            'daily checks.'),
+           ('en',
+            'cleanliness',
+            'How often are the rooms cleaned?',
+            'Rooms are cleaned every day. Fresh towels and linen are provided on request, and linen is '
+            'changed every 3 days.'),
+           ('en',
+            'services',
+            'What services and facilities are available?',
+            'Rixos Premium Seagate offers: Airport Transfers, Babysitting Service, Beach Club, Business '
+            "Centre, Children's Pool, Concierge Desk, Conference Facilities, Daily Housekeeping, Diving and "
+            'Snorkelling Centre, Doctor on Call, Evening Entertainment, Fitness Centre, Free Wi-Fi, Gift '
+            "Shop, Guest Parking, In-Room Dining, Kids' Club, Laundry Service, Private Beach, Resort "
+            'Shuttle, Restaurants and Bars, Spa and Wellness Centre, Sports Courts, Swimming Pools, Water '
+            'Park, Water Sports Centre.'),
+           ('en',
+            'views',
+            'Which room views are available?',
+            'Rixos Premium Seagate has rooms with these views: Garden View, Pool View, Sea View. Ask me '
+            'about a specific view and I will list the rooms.'),
+           ('en',
+            'views',
+            'Do you have sea view rooms?',
+            'Yes. Sea view rooms: Deluxe Room Sea View, Junior Suite Sea View, One Bedroom Family Suite.'),
+           ('en',
+            'views',
+            'Do you have garden view rooms?',
+            'Yes. Garden view rooms: Superior Room Garden View, Family Room Garden View, Two Bedroom Family '
+            'Suite.'),
+           ('en',
+            'views',
+            'Do you have pool view rooms?',
+            'Yes. Pool view rooms: Premium Room Pool View, Swim-Up Junior Suite.'),
+           ('en',
+            'location',
+            'Where is the hotel?',
+            'Rixos Premium Seagate is in Sharm El Sheikh (Nabq Bay, Sharm El Sheikh).'),
+           ('en',
+            'best_for',
+            'Who is this hotel best for?',
+            'Rixos Premium Seagate suits families with children and water-park fans.'),
+           ('en', 'wifi', 'Is Wi-Fi free?', 'Yes. Free Wi-Fi is available in rooms and public areas.'),
+           ('en',
+            'beach',
+            'Is there a beach?',
+            'Yes. Rixos Premium Seagate has a beach area with loungers; some services like water sports cost '
+            'extra.'),
+           ('en', 'pool', 'Does the hotel have a swimming pool?', "Yes. There is also a children's pool."),
+           ('en',
+            'kids',
+            'Is the hotel good for children?',
+            "Yes. There is a kids club and a children's pool."),
+           ('en', 'spa', 'Is there a spa or gym?', 'Yes. Spa and wellness centre. Fitness centre.'),
+           ('en',
+            'dining',
+            'What restaurants are there?',
+            'Restaurants: Turquoise Kitchen (International), Sakura Pavilion (Japanese-inspired), Anatolia '
+            'Table (Turkish), Citrus Beach Grill (Mediterranean grill), Nabq Lounge (Drinks and light '
+            'snacks).'),
+           ('en',
+            'transport',
+            'Do you offer airport transfer?',
+            'Yes, airport transfer can be arranged for an extra charge.'),
+           ('en', 'parking', 'Is there parking?', 'Yes, guest parking is available.'),
+           ('en', 'medical', 'Is there a doctor?', 'A doctor is on call 24 hours.'),
+           ('en',
+            'sample',
+            'Is this official Rixos information?',
+            'No. This is sample data made for a demo project, not official Rixos information.'),
+           ('ar',
+            'cleanliness',
+            'النظافة عندكم عاملة إزاي؟',
+            'تقييم النظافة في Rixos Premium Seagate حوالي 9.4 من 10 (تقييم تجريبي مش رسمي). الغرف بتتنضف كل '
+            'يوم، والفوط والمفروشات بتتغير حسب الطلب أو كل 3 أيام، والحمامات والأسطح بتتعقم، والمسابح '
+            'والشاطئ بيتنضفوا ويتراجعوا كل يوم.'),
+           ('ar',
+            'cleanliness',
+            'الغرف بتتنضف كام مرة؟',
+            'الغرف بتتنضف كل يوم، ولو عايز فوط جديدة في أي وقت اطلبها من الاستقبال.'),
+           ('ar',
+            'services',
+            'ايه الخدمات والمرافق المتاحة؟',
+            'في Rixos Premium Seagate متاح: Conference Facilities، أكوا بارك، بيتش كلوب، بيزنس سنتر، ترفيه '
+            'ليلي، توصيل من وإلى المطار، جيم، خدمة غرف، دكتور تحت الطلب، رعاية أطفال، ركن سيارات، رياضات '
+            'مائية، سبا، شاتل داخلي، شاطئ خاص، غطس وسنوركلينج، كونسيرج، محل هدايا، مسابح، مسبح أطفال، مطاعم '
+            'وبارات، مغسلة، ملاعب، نادي أطفال، نظافة يومية للغرف، واي فاي مجاني.'),
+           ('ar',
+            'views',
+            'ايه الاطلالات المتاحة للغرف؟',
+            'في Rixos Premium Seagate فيه غرف بإطلالات: إطلالة بحرية (ع البحر)، إطلالة على الحديقة، إطلالة '
+            'على المسبح. اسألني عن إطلالة معينة وأقولك الغرف.'),
+           ('ar',
+            'views',
+            'فيه غرف ع البحر؟',
+            'ايوه، غرف إطلالة بحرية: ديلوكس غرفة إطلالة بحرية، جناح جونيور إطلالة بحرية، غرفة نوم واحدة '
+            'عائلية جناح.'),
+           ('ar',
+            'views',
+            'فيه غرف اطلالة حديقة؟',
+            'ايوه، غرف إطلالة حديقة: سوبيريور غرفة إطلالة على الحديقة، عائلية غرفة إطلالة على الحديقة، '
+            'غرفتين نوم عائلية جناح.'),
+           ('ar',
+            'views',
+            'فيه غرف اطلالة مسبح؟',
+            'ايوه، غرف إطلالة مسبح: بريميوم غرفة إطلالة على المسبح، سويم أب جناح جونيور.'),
+           ('ar', 'location', 'الفندق فين؟', 'Rixos Premium Seagate في شرم الشيخ (خليج نبق، شرم الشيخ).'),
+           ('ar',
+            'best_for',
+            'الفندق ده مناسب لمين؟',
+            'Rixos Premium Seagate مناسب لـ العائلات اللي معاها أطفال ومحبي الأكوا بارك.'),
+           ('ar', 'wifi', 'الواي فاي مجاني؟', 'ايوه، الواي فاي مجاني في الغرف والأماكن العامة.'),
+           ('ar',
+            'beach',
+            'فيه شاطئ؟',
+            'ايوه، فيه شاطئ بشماسي وكراسي، وبعض الأنشطة زي الرياضات المائية بمصاريف إضافية.'),
+           ('ar', 'pool', 'فيه مسبح؟', 'ايوه، فيه مسابح ومسبح للأطفال.'),
+           ('ar', 'kids', 'الفندق مناسب للأطفال؟', 'ايوه، فيه نادي أطفال ومسبح للأطفال.'),
+           ('ar', 'spa', 'فيه سبا أو جيم؟', 'ايوه، سبا ومركز صحي. وجيم.'),
+           ('ar',
+            'dining',
+            'ايه المطاعم الموجودة؟',
+            'المطاعم: Turquoise Kitchen، Sakura Pavilion، Anatolia Table، Citrus Beach Grill، Nabq Lounge.'),
+           ('ar', 'transport', 'فيه توصيل من المطار؟', 'ايوه، ممكن ترتيب توصيل من المطار بمصاريف إضافية.'),
+           ('ar', 'parking', 'فيه جراج؟', 'ايوه، فيه ركن سيارات للنزلاء.'),
+           ('ar', 'medical', 'فيه دكتور؟', 'ايوه، دكتور تحت الطلب 24 ساعة.'),
+           ('ar',
+            'sample',
+            'دي معلومات رسمية من ريكسوس؟',
+            'لا، دي بيانات تجريبية معمولة لمشروع تجريبي، مش معلومات رسمية من ريكسوس.')]},
+ {'name': 'Rixos Premium Magawish Suites & Villas',
+  'data_status': 'SAMPLE',
+  'cleanliness_score': 9.5,
+  'profile': {'description': 'An all-suite and villa resort concept in Hurghada, organized around gardens, '
+                             'lagoon-style pools, outdoor living, and relaxed Red Sea dining.',
+              'category': 'Luxury suites and villas resort',
+              'star_rating': 5,
+              'highlights': ['Suites and villas',
+                             'Lagoon-style pool setting',
+                             'Outdoor living',
+                             'Red Sea dining',
+                             'Cleanliness rating 9.5/10 (sample)',
+                             'Views: Garden View, Lagoon View, Pool View, Sea View'],
+              'check_in': '15:00',
+              'check_out': '12:00',
+              'reception_hours': '24-hour reception',
+              'accessibility': 'Accessibility features vary by room type; confirm before booking.',
+              'services_text': 'Services at Rixos Premium Magawish Suites & Villas: Airport Transfers, '
+                               "Babysitting Service, Business Centre, Children's Pool, Concierge Desk, Daily "
+                               'Housekeeping, Diving and Snorkelling Centre, Doctor on Call, Evening '
+                               'Entertainment, Fitness Centre, Free Wi-Fi, Gift Shop, Guest Parking, In-Room '
+                               "Dining, Kids' Club, Laundry Service, Private Beach, Resort Shuttle, "
+                               'Restaurants and Bars, Spa and Wellness Centre, Sports Courts, Swimming '
+                               'Pools, Water Sports Centre. Cleanliness rating (sample): 9.5/10. 24-hour '
+                               'reception. Location: Magawish, Hurghada, Red Sea. Best for groups, divers, '
+                               'and guests who want suites or villas. Room views available: Garden View, '
+                               'Lagoon View, Pool View, Sea View.',
+              'website': None},
+  'services': [{'code': 'PRIVATE_BEACH',
+                'description': None,
+                'location': None,
+                'hours': None,
+                'reservation_required': None,
+                'extra_charge': None,
+                'available': True},
+               {'code': 'SWIMMING_POOL',
+                'description': 'Indicative swimming pools service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '08:00-20:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'RESTAURANT',
+                'description': 'Indicative restaurants and bars service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SPA',
+                'description': 'Indicative spa and wellness centre service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': True,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'GYM',
+                'description': 'Indicative fitness centre service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'KIDS_CLUB',
+                'description': "Indicative kids' club service; operating arrangements vary seasonally.",
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'WATER_SPORTS',
+                'description': 'Indicative water sports centre service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': True,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'PARKING',
+                'description': 'Indicative guest parking service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'KIDS_POOL',
+                'description': "Indicative children's pool service; operating arrangements vary seasonally.",
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '08:00-20:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'ROOM_SERVICE',
+                'description': 'Indicative in-room dining service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'CONCIERGE',
+                'description': 'Indicative concierge desk service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'LAUNDRY',
+                'description': 'Indicative laundry service service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'AIRPORT_TRANSFER',
+                'description': 'Indicative airport transfers service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'ENTERTAINMENT',
+                'description': 'Indicative evening entertainment service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SHUTTLE',
+                'description': 'Indicative resort shuttle service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SPORTS_COURTS',
+                'description': 'Indicative sports courts service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'WIFI_HOTEL',
+                'description': 'Free Wi-Fi in rooms and public areas.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '24 hours'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'HOUSEKEEPING',
+                'description': 'Daily room cleaning, fresh towels, and evening turndown on request.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'MEDICAL',
+                'description': 'Doctor on call and first-aid support, 24 hours.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '24 hours'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SHOP',
+                'description': 'Souvenirs, beachwear, and daily essentials.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'BUSINESS_CENTER',
+                'description': 'Printing, copying, and work space for guests.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'BABYSITTING',
+                'description': 'Babysitting on request with advance booking; extra charge.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': True,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'DIVING_CENTER',
+                'description': 'Red Sea diving and snorkelling trips with instructors; extra charge.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': True,
+                'extra_charge': True,
+                'available': True}],
+  'restaurants': [{'name': 'Lagoon Table',
+                   'type': 'All-Day Dining',
+                   'cuisine': 'International',
+                   'description': 'Lagoon Table is a all-day dining venue at Rixos Premium Magawish Suites & '
+                                  'Villas, serving international in a relaxed resort setting. Menu, service '
+                                  'times, and inclusion in meal plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['BREAKFAST', 'DINNER'],
+                   'reservation_required': False,
+                   'extra_charge': False,
+                   'dress_code': 'Resort-smart attire'},
+                  {'name': 'La Brise',
+                   'type': 'À La Carte',
+                   'cuisine': 'Mediterranean',
+                   'description': 'La Brise is a à la carte venue at Rixos Premium Magawish Suites & Villas, '
+                                  'serving mediterranean in a relaxed resort setting. Menu, service times, '
+                                  'and inclusion in meal plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['DINNER'],
+                   'reservation_required': True,
+                   'extra_charge': True,
+                   'dress_code': 'Resort-smart attire'},
+                  {'name': 'Fuego Grill',
+                   'type': 'Grill',
+                   'cuisine': 'Open-fire grill',
+                   'description': 'Fuego Grill is a grill venue at Rixos Premium Magawish Suites & Villas, '
+                                  'serving open-fire grill in a relaxed resort setting. Menu, service times, '
+                                  'and inclusion in meal plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['DINNER'],
+                   'reservation_required': False,
+                   'extra_charge': True,
+                   'dress_code': 'Resort-smart attire'},
+                  {'name': 'Palma Café',
+                   'type': 'Café',
+                   'cuisine': 'Coffee and pastries',
+                   'description': 'Palma Café is a café venue at Rixos Premium Magawish Suites & Villas, '
+                                  'serving coffee and pastries in a relaxed resort setting. Menu, service '
+                                  'times, and inclusion in meal plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['DINNER'],
+                   'reservation_required': False,
+                   'extra_charge': True,
+                   'dress_code': 'Resort-smart attire'}],
+  'policies': [{'type': 'CHECK_IN',
+                'title': 'Arrival and departure',
+                'description': 'Check-in begins at 15:00 and check-out is by 12:00. Early arrival and late '
+                               'departure are subject to availability and may carry a charge.',
+                'conditions': {'check_in': '15:00', 'check_out': '12:00'}},
+               {'type': 'CANCELLATION',
+                'title': 'Cancellation',
+                'description': 'Flexible-rate bookings may be cancelled without charge until seven days '
+                               'before arrival. Later cancellation may incur a one-night charge; the booked '
+                               'rate terms take precedence.',
+                'conditions': {'late_fee': 'one night',
+                               'rate_plan_overrides': True,
+                               'free_cancellation_until_days': 7}},
+               {'type': 'MODIFICATION',
+                'title': 'Reservation changes',
+                'description': 'Reservation changes are subject to availability and the conditions of the '
+                               'selected rate. A change may alter the nightly price.',
+                'conditions': {'subject_to_availability': True}},
+               {'type': 'CHILDREN',
+                'title': 'Children and occupancy',
+                'description': 'Children are welcome. Maximum occupancy and child capacity vary by room '
+                               'type; each room category has its own listed capacity.',
+                'conditions': {'capacity_source': 'room_type'}},
+               {'type': 'EXTRA_BED',
+                'title': 'Extra beds and baby cots',
+                'description': 'Extra-bed and cot requests must be made in advance and are subject to room '
+                               'layout, availability, and any applicable charge.',
+                'conditions': {'pre_request': True}},
+               {'type': 'PETS',
+                'title': 'Pets',
+                'description': 'Pets are not accommodated, except where applicable law requires otherwise. '
+                               'Confirm service-animal arrangements directly with the hotel.',
+                'conditions': {'pets_allowed': False, 'service_animal_confirmation': True}},
+               {'type': 'SMOKING',
+                'title': 'Smoking',
+                'description': 'Guest rooms are non-smoking. Smoking is permitted only in designated outdoor '
+                               'areas where provided.',
+                'conditions': {'guest_rooms_smoking': False}},
+               {'type': 'DEPOSIT',
+                'title': 'Deposit and payment',
+                'description': 'A payment card may be requested to guarantee the stay, and a '
+                               'pre-authorisation may be taken at arrival. Actual requirements depend on the '
+                               'selected rate.',
+                'conditions': {'pre_authorisation': True, 'rate_plan_overrides': True}},
+               {'type': 'IDENTIFICATION',
+                'title': 'Guest identification',
+                'description': 'Each adult guest should present valid identification at check-in. '
+                               'Requirements for international guests may differ.',
+                'conditions': {'adult_identification': True}},
+               {'type': 'POOL',
+                'title': 'Pool and beach safety',
+                'description': 'Children must be supervised by a responsible adult in pool and beach areas. '
+                               'Facility hours and seasonal access are subject to posted notices.',
+                'conditions': {'children_supervision': True}},
+               {'type': 'DRESS_CODE',
+                'title': 'Restaurant dress',
+                'description': 'Resort-smart attire is requested in evening à la carte venues; swimwear is '
+                               'not suitable in indoor dining rooms.',
+                'conditions': {'evening_venues': 'resort-smart'}},
+               {'type': 'ACCESSIBILITY',
+                'title': 'Accessibility requests',
+                'description': 'Accessibility needs should be shared before arrival so the hotel can confirm '
+                               'the most suitable route, room, and assistance.',
+                'conditions': {'advance_notice_recommended': True}},
+               {'type': 'CLEANLINESS',
+                'title': 'Cleanliness and housekeeping',
+                'description': 'Rixos Premium Magawish Suites & Villas is rated 9.5 out of 10 for '
+                               'cleanliness (sample guest rating, not an official score). Rooms are cleaned '
+                               'every day and linens and towels are changed on request or every 3 days. '
+                               'Bathrooms and high-touch surfaces are disinfected at each service. Pools and '
+                               'the beach area are cleaned and checked every day, and restaurants follow '
+                               'food-safety rules with daily checks.',
+                'conditions': {'scale': 10, 'sample': True, 'cleanliness_score': 9.5}},
+               {'type': 'HYGIENE',
+                'title': 'Hygiene and safety',
+                'description': 'Hand sanitiser is available in public areas. Water and ice are treated. Pool '
+                               'water is tested several times a day. Staff follow daily hygiene checklists. '
+                               '(Sample data.)',
+                'conditions': {'pool_water_checks_per_day': 3}}],
+  'rooms': [{'name': 'Deluxe Room Garden View King Bed',
+             'name_ar': 'ديلوكس غرفة إطلالة على الحديقة سرير كينج',
+             'view': 'Garden View',
+             'bed': '1 King Bed',
+             'size_sqm': 42.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Deluxe Room Garden View King Bed is a deluxe room in the luxury suites and '
+                            'villas resort portfolio. The 42 m² layout has 1 bedroom and 1 bathroom, with 1 '
+                            'king bed. It accommodates up to 2 adults and 1 children (3 guests total), with '
+                            'a garden view. The room includes an open sleeping and sitting area. Pool '
+                            'access, where offered, is through the linked facility or room feature. Layout, '
+                            'views, and amenities should be confirmed directly with the hotel.',
+             'description_ar': 'ديلوكس غرفة إطلالة على الحديقة سرير كينج: 42 متر مربع، سرير واحد كينج (سرير '
+                               'دبل كبير)، إطلالة على الحديقة. تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. '
+                               'بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Deluxe Room Garden View Twin Bed',
+             'name_ar': 'ديلوكس غرفة إطلالة على الحديقة سريرين منفصلين',
+             'view': 'Garden View',
+             'bed': '2 Twin Beds',
+             'size_sqm': 45.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Deluxe Room Garden View Twin Bed is a deluxe room in the luxury suites and '
+                            'villas resort portfolio. The 45 m² layout has 1 bedroom and 1 bathroom, with 2 '
+                            'twin beds. It accommodates up to 2 adults and 1 children (3 guests total), with '
+                            'a garden view. The room includes an open sleeping and sitting area. Pool '
+                            'access, where offered, is through the linked facility or room feature. Layout, '
+                            'views, and amenities should be confirmed directly with the hotel.',
+             'description_ar': 'ديلوكس غرفة إطلالة على الحديقة سريرين منفصلين: 45 متر مربع، سريرين منفصلين، '
+                               'إطلالة على الحديقة. تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية '
+                               'للمشروع.',
+             'units': 25},
+            {'name': 'Suite King Bed',
+             'name_ar': 'جناح سرير كينج',
+             'view': 'Pool View',
+             'bed': '1 King Bed',
+             'size_sqm': 59.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Suite King Bed is a suite suite in the luxury suites and villas resort '
+                            'portfolio. The 59 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a pool view. '
+                            'The room includes a separate living area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'جناح سرير كينج: 59 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة على '
+                               'المسبح. تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. فيها ركنة جلوس منفصلة. '
+                               'بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Suite Twin Beds',
+             'name_ar': 'جناح سريرين منفصلين',
+             'view': 'Garden View',
+             'bed': '2 Twin Beds',
+             'size_sqm': 54.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Suite Twin Beds is a suite suite in the luxury suites and villas resort '
+                            'portfolio. The 54 m² layout has 1 bedroom and 1 bathroom, with 2 twin beds. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a garden '
+                            'view. The room includes a separate living area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'جناح سريرين منفصلين: 54 متر مربع، سريرين منفصلين، إطلالة على الحديقة. تتسع '
+                               'لحد 2 بالغين و1 أطفال. فيها بلكونة. فيها ركنة جلوس منفصلة. بيانات تجريبية '
+                               'للمشروع.',
+             'units': 8},
+            {'name': 'Lagoon Deluxe Suite',
+             'name_ar': 'لاجون ديلوكس جناح',
+             'view': 'Lagoon View',
+             'bed': '1 King Bed',
+             'size_sqm': 55.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Lagoon Deluxe Suite is a deluxe suite in the luxury suites and villas resort '
+                            'portfolio. The 55 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a lagoon '
+                            'view. The room includes a separate living area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'لاجون ديلوكس جناح: 55 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة على '
+                               'اللاجون. تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. فيها ركنة جلوس منفصلة. '
+                               'بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Lagoon Swim-up Suite',
+             'name_ar': 'لاجون سويم أب جناح',
+             'view': 'Lagoon View',
+             'bed': '1 King Bed',
+             'size_sqm': 59.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': False,
+             'description': 'Lagoon Swim-up Suite is a suite suite in the luxury suites and villas resort '
+                            'portfolio. The 59 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a lagoon '
+                            'view. The room includes a separate living area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'لاجون سويم أب جناح: 59 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة على '
+                               'اللاجون. تتسع لحد 2 بالغين و1 أطفال. فيها تراس. فيها ركنة جلوس منفصلة. '
+                               'بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Superior Suite',
+             'name_ar': 'سوبيريور جناح',
+             'view': 'Sea View',
+             'bed': '1 King Bed',
+             'size_sqm': 64.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Superior Suite is a superior suite in the luxury suites and villas resort '
+                            'portfolio. The 64 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a sea view. '
+                            'The room includes a separate living area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'سوبيريور جناح: 64 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة بحرية (ع '
+                               'البحر). تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. فيها ركنة جلوس منفصلة. '
+                               'بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Executive Family Suite',
+             'name_ar': 'إكزكتيف عائلية جناح',
+             'view': 'Sea View',
+             'bed': '1 King Bed',
+             'size_sqm': 59.0,
+             'max_adults': 3,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Executive Family Suite is a executive suite in the luxury suites and villas '
+                            'resort portfolio. The 59 m² layout has 1 bedroom and 1 bathroom, with 1 king '
+                            'bed. It accommodates up to 3 adults and 1 children (4 guests total), with a sea '
+                            'view. The room includes a separate living area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'إكزكتيف عائلية جناح: 59 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة '
+                               'بحرية (ع البحر). تتسع لحد 3 بالغين و1 أطفال. فيها بلكونة. فيها ركنة جلوس '
+                               'منفصلة. بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Pool Villa',
+             'name_ar': 'مسبح فيلا',
+             'view': 'Pool View',
+             'bed': '1 King Bed',
+             'size_sqm': 116.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': False,
+             'description': 'Pool Villa is a villa villa in the luxury suites and villas resort portfolio. '
+                            'The 116 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a pool view. '
+                            'The room includes a separate living area and a dining area with a kitchenette. '
+                            'A private pool is assigned to this villa. Layout, views, and amenities should '
+                            'be confirmed directly with the hotel.',
+             'description_ar': 'مسبح فيلا: 116 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة على المسبح. '
+                               'تتسع لحد 2 بالغين و1 أطفال. فيها تراس. فيها مسبح خاص. فيها ركنة جلوس منفصلة. '
+                               'بيانات تجريبية للمشروع.',
+             'units': 6},
+            {'name': 'Royal Villa',
+             'name_ar': 'فيلا ملكية',
+             'view': 'Lagoon View',
+             'bed': '1 King Bed',
+             'size_sqm': 119.0,
+             'max_adults': 3,
+             'max_children': 1,
+             'balcony': False,
+             'description': 'Royal Villa is a royal villa in the luxury suites and villas resort portfolio. '
+                            'The 119 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 3 adults and 1 children (4 guests total), with a lagoon '
+                            'view. The room includes a separate living area and a dining area with a '
+                            'kitchenette. Pool access, where offered, is through the linked facility or room '
+                            'feature. Layout, views, and amenities should be confirmed directly with the '
+                            'hotel.',
+             'description_ar': 'فيلا ملكية: 119 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة على '
+                               'اللاجون. تتسع لحد 3 بالغين و1 أطفال. فيها تراس. فيها ركنة جلوس منفصلة. '
+                               'بيانات تجريبية للمشروع.',
+             'units': 2},
+            {'name': 'Superior Room Sea View Twin Beds',
+             'name_ar': 'سوبيريور غرفة سريرين منفصلين إطلالة على البحر',
+             'view': 'Sea View',
+             'bed': '2 Twin Beds',
+             'size_sqm': 38.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Superior Room Sea View Twin Beds is a superior room in the luxury beachfront '
+                            'resort portfolio. The 38 m² layout has 1 bedroom and 1 bathroom, with 2 twin '
+                            'beds. It accommodates up to 2 adults and 1 children (3 guests total), with a '
+                            'sea view. Layout, views, and amenities should be confirmed directly with the '
+                            'hotel.',
+             'description_ar': 'سوبيريور غرفة سريرين منفصلين: 38 متر مربع، سريرين منفصلين، إطلالة على البحر. '
+                               'تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Deluxe Room Pool View Twin Beds',
+             'name_ar': 'ديلوكس غرفة سريرين منفصلين إطلالة على المسبح',
+             'view': 'Pool View',
+             'bed': '2 Twin Beds',
+             'size_sqm': 40.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Deluxe Room Pool View Twin Beds is a deluxe room in the luxury beachfront '
+                            'resort portfolio. The 40 m² layout has 1 bedroom and 1 bathroom, with 2 twin '
+                            'beds. It accommodates up to 2 adults and 1 children (3 guests total), with a '
+                            'pool view. Layout, views, and amenities should be confirmed directly with the '
+                            'hotel.',
+             'description_ar': 'ديلوكس غرفة سريرين منفصلين: 40 متر مربع، سريرين منفصلين، إطلالة على المسبح. '
+                               'تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Premium Room Lagoon View Twin Beds',
+             'name_ar': 'بريميوم غرفة سريرين منفصلين إطلالة على Lagoon',
+             'view': 'Lagoon View',
+             'bed': '2 Twin Beds',
+             'size_sqm': 42.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Premium Room Lagoon View Twin Beds is a premium room in the luxury beachfront '
+                            'resort portfolio. The 42 m² layout has 1 bedroom and 1 bathroom, with 2 twin '
+                            'beds. It accommodates up to 2 adults and 1 children (3 guests total), with a '
+                            'lagoon view. Layout, views, and amenities should be confirmed directly with the '
+                            'hotel.',
+             'description_ar': 'بريميوم غرفة سريرين منفصلين: 42 متر مربع، سريرين منفصلين، إطلالة على Lagoon. '
+                               'تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 25}],
+  'faqs': [('en',
+            'rooms',
+            'Which room types can I compare?',
+            'I can compare the room categories, occupancy, layout, outlook, and registered amenities shown '
+            'for this property.'),
+           ('en',
+            'family',
+            'Which rooms suit a family?',
+            'Room suitability depends on the registered adult and child capacity. Share your party size and '
+            'I can narrow the options.'),
+           ('en',
+            'rates',
+            'What is included in the rate?',
+            'Inclusions depend on the selected rate plan. The plan lists its meal basis, included services, '
+            'and conditions.'),
+           ('en',
+            'availability',
+            'Can you check availability?',
+            'Yes. Please share your check-in and check-out dates, number of adults, children, and rooms '
+            'required.'),
+           ('en',
+            'policies',
+            'What time is check-in?',
+            'The listed check-in time is indicative; please confirm current arrangements with the hotel.'),
+           ('en',
+            'facilities',
+            'What facilities are available?',
+            'Facilities vary by property. I can share the facilities linked to the hotel you select.'),
+           ('en',
+            'dining',
+            'Do I need to reserve a restaurant?',
+            'Reservation conditions vary by venue and are shown with each restaurant where specified.'),
+           ('en',
+            'offers',
+            'Can an offer be combined with another offer?',
+            'Combination rules are shown on each offer when the hotel has supplied them.'),
+           ('en',
+            'contact',
+            'Can you give me the official hotel contact?',
+            'Official contact details are not yet confirmed. Please use a contact channel published by the '
+            'hotel.'),
+           ('en',
+            'transport',
+            'Can you arrange airport transportation?',
+            'Transport options depend on the selected property. Service information is indicative and should '
+            'be confirmed with the hotel.'),
+           ('ar',
+            'rooms',
+            'ما أنواع الغرف التي يمكنني مقارنتها؟',
+            'يمكنني مقارنة فئات الغرف والسعة والتصميم والإطلالة والميزات المسجلة لهذا الفندق.'),
+           ('ar',
+            'family',
+            'ما الغرف المناسبة للعائلات؟',
+            'تعتمد ملاءمة الغرفة على السعة المسجلة للبالغين والأطفال. اذكر عدد أفراد مجموعتك لأساعدك في '
+            'تحديد الخيارات.'),
+           ('ar',
+            'rates',
+            'ما الذي يشمله السعر؟',
+            'تختلف المزايا حسب خطة السعر. توضح الخطة نوع الوجبات والخدمات المشمولة والشروط.'),
+           ('ar',
+            'availability',
+            'هل يمكنكم التحقق من التوافر؟',
+            'نعم. أرسل تاريخي الوصول والمغادرة وعدد البالغين والأطفال والغرف المطلوبة.'),
+           ('ar',
+            'policies',
+            'ما موعد تسجيل الوصول؟',
+            'موعد تسجيل الوصول المدرج إرشادي؛ يُرجى تأكيد الترتيبات الحالية مع الفندق.'),
+           ('ar',
+            'facilities',
+            'ما المرافق المتاحة؟',
+            'تختلف المرافق حسب الفندق. يمكنني عرض المرافق المرتبطة بالفرع الذي تختاره.'),
+           ('ar',
+            'dining',
+            'هل أحتاج إلى حجز المطعم؟',
+            'تختلف شروط الحجز حسب المطعم، وتظهر عند توفرها في معلومات كل مطعم.'),
+           ('ar',
+            'offers',
+            'هل يمكن الجمع بين عرضين؟',
+            'تُعرض قواعد الجمع ضمن كل عرض عندما تكون مسجلة لدى الفندق.'),
+           ('ar',
+            'contact',
+            'هل يمكنكم تزويدي بجهة الاتصال الرسمية؟',
+            'بيانات الاتصال الرسمية غير مؤكدة بعد. يُرجى استخدام وسيلة اتصال منشورة من الفندق.'),
+           ('ar',
+            'transport',
+            'هل يمكن ترتيب النقل من المطار؟',
+            'تختلف خيارات النقل حسب الفندق. معلومات الخدمة إرشادية ويجب تأكيدها مع الفندق.'),
+           ('en',
+            'cleanliness',
+            'How clean is the hotel?',
+            'Rixos Premium Magawish Suites & Villas is rated 9.5 out of 10 for cleanliness (sample guest '
+            'rating, not an official score). Rooms are cleaned every day and linens and towels are changed '
+            'on request or every 3 days. Bathrooms and high-touch surfaces are disinfected at each service. '
+            'Pools and the beach area are cleaned and checked every day, and restaurants follow food-safety '
+            'rules with daily checks.'),
+           ('en',
+            'cleanliness',
+            'How often are the rooms cleaned?',
+            'Rooms are cleaned every day. Fresh towels and linen are provided on request, and linen is '
+            'changed every 3 days.'),
+           ('en',
+            'services',
+            'What services and facilities are available?',
+            'Rixos Premium Magawish Suites & Villas offers: Airport Transfers, Babysitting Service, Business '
+            "Centre, Children's Pool, Concierge Desk, Daily Housekeeping, Diving and Snorkelling Centre, "
+            'Doctor on Call, Evening Entertainment, Fitness Centre, Free Wi-Fi, Gift Shop, Guest Parking, '
+            "In-Room Dining, Kids' Club, Laundry Service, Private Beach, Resort Shuttle, Restaurants and "
+            'Bars, Spa and Wellness Centre, Sports Courts, Swimming Pools, Water Sports Centre.'),
+           ('en',
+            'views',
+            'Which room views are available?',
+            'Rixos Premium Magawish Suites & Villas has rooms with these views: Garden View, Lagoon View, '
+            'Pool View, Sea View. Ask me about a specific view and I will list the rooms.'),
+           ('en',
+            'views',
+            'Do you have sea view rooms?',
+            'Yes. Sea view rooms: Superior Suite, Executive Family Suite.'),
+           ('en',
+            'views',
+            'Do you have garden view rooms?',
+            'Yes. Garden view rooms: Deluxe Room Garden View King Bed, Deluxe Room Garden View Twin Bed, '
+            'Suite Twin Beds.'),
+           ('en',
+            'views',
+            'Do you have pool view rooms?',
+            'Yes. Pool view rooms: Suite King Bed, Lagoon Deluxe Suite, Lagoon Swim-up Suite, Pool Villa, '
+            'Royal Villa.'),
+           ('en',
+            'location',
+            'Where is the hotel?',
+            'Rixos Premium Magawish Suites & Villas is in Hurghada (Magawish, Hurghada, Red Sea).'),
+           ('en',
+            'best_for',
+            'Who is this hotel best for?',
+            'Rixos Premium Magawish Suites & Villas suits groups, divers, and guests who want suites or '
+            'villas.'),
+           ('en', 'wifi', 'Is Wi-Fi free?', 'Yes. Free Wi-Fi is available in rooms and public areas.'),
+           ('en',
+            'beach',
+            'Is there a beach?',
+            'Yes. Rixos Premium Magawish Suites & Villas has a beach area with loungers; some services like '
+            'water sports cost extra.'),
+           ('en', 'pool', 'Does the hotel have a swimming pool?', "Yes. There is also a children's pool."),
+           ('en',
+            'kids',
+            'Is the hotel good for children?',
+            "Yes. There is a kids club and a children's pool."),
+           ('en', 'spa', 'Is there a spa or gym?', 'Yes. Spa and wellness centre. Fitness centre.'),
+           ('en',
+            'dining',
+            'What restaurants are there?',
+            'Restaurants: Lagoon Table (International), La Brise (Mediterranean), Fuego Grill (Open-fire '
+            'grill), Palma Café (Coffee and pastries).'),
+           ('en',
+            'transport',
+            'Do you offer airport transfer?',
+            'Yes, airport transfer can be arranged for an extra charge.'),
+           ('en', 'parking', 'Is there parking?', 'Yes, guest parking is available.'),
+           ('en', 'medical', 'Is there a doctor?', 'A doctor is on call 24 hours.'),
+           ('en',
+            'sample',
+            'Is this official Rixos information?',
+            'No. This is sample data made for a demo project, not official Rixos information.'),
+           ('ar',
+            'cleanliness',
+            'النظافة عندكم عاملة إزاي؟',
+            'تقييم النظافة في Rixos Premium Magawish Suites & Villas حوالي 9.5 من 10 (تقييم تجريبي مش رسمي). '
+            'الغرف بتتنضف كل يوم، والفوط والمفروشات بتتغير حسب الطلب أو كل 3 أيام، والحمامات والأسطح بتتعقم، '
+            'والمسابح والشاطئ بيتنضفوا ويتراجعوا كل يوم.'),
+           ('ar',
+            'cleanliness',
+            'الغرف بتتنضف كام مرة؟',
+            'الغرف بتتنضف كل يوم، ولو عايز فوط جديدة في أي وقت اطلبها من الاستقبال.'),
+           ('ar',
+            'services',
+            'ايه الخدمات والمرافق المتاحة؟',
+            'في Rixos Premium Magawish Suites & Villas متاح: بيزنس سنتر، ترفيه ليلي، توصيل من وإلى المطار، '
+            'جيم، خدمة غرف، دكتور تحت الطلب، رعاية أطفال، ركن سيارات، رياضات مائية، سبا، شاتل داخلي، شاطئ '
+            'خاص، غطس وسنوركلينج، كونسيرج، محل هدايا، مسابح، مسبح أطفال، مطاعم وبارات، مغسلة، ملاعب، نادي '
+            'أطفال، نظافة يومية للغرف، واي فاي مجاني.'),
+           ('ar',
+            'views',
+            'ايه الاطلالات المتاحة للغرف؟',
+            'في Rixos Premium Magawish Suites & Villas فيه غرف بإطلالات: إطلالة بحرية (ع البحر)، إطلالة على '
+            'الحديقة، إطلالة على اللاجون، إطلالة على المسبح. اسألني عن إطلالة معينة وأقولك الغرف.'),
+           ('ar', 'views', 'فيه غرف ع البحر؟', 'ايوه، غرف إطلالة بحرية: سوبيريور جناح، إكزكتيف عائلية جناح.'),
+           ('ar',
+            'views',
+            'فيه غرف اطلالة حديقة؟',
+            'ايوه، غرف إطلالة حديقة: ديلوكس غرفة إطلالة على الحديقة سرير كينج، ديلوكس غرفة إطلالة على '
+            'الحديقة سريرين منفصلين، جناح سريرين منفصلين.'),
+           ('ar',
+            'views',
+            'فيه غرف اطلالة مسبح؟',
+            'ايوه، غرف إطلالة مسبح: جناح سرير كينج، لاجون ديلوكس جناح، لاجون سويم أب جناح، مسبح فيلا، فيلا '
+            'ملكية.'),
+           ('ar',
+            'location',
+            'الفندق فين؟',
+            'Rixos Premium Magawish Suites & Villas في الغردقة (مجاويش، الغردقة، البحر الأحمر).'),
+           ('ar',
+            'best_for',
+            'الفندق ده مناسب لمين؟',
+            'Rixos Premium Magawish Suites & Villas مناسب لـ المجموعات والغطاسين ومحبي الأجنحة والفيلات.'),
+           ('ar', 'wifi', 'الواي فاي مجاني؟', 'ايوه، الواي فاي مجاني في الغرف والأماكن العامة.'),
+           ('ar',
+            'beach',
+            'فيه شاطئ؟',
+            'ايوه، فيه شاطئ بشماسي وكراسي، وبعض الأنشطة زي الرياضات المائية بمصاريف إضافية.'),
+           ('ar', 'pool', 'فيه مسبح؟', 'ايوه، فيه مسابح ومسبح للأطفال.'),
+           ('ar', 'kids', 'الفندق مناسب للأطفال؟', 'ايوه، فيه نادي أطفال ومسبح للأطفال.'),
+           ('ar', 'spa', 'فيه سبا أو جيم؟', 'ايوه، سبا ومركز صحي. وجيم.'),
+           ('ar',
+            'dining',
+            'ايه المطاعم الموجودة؟',
+            'المطاعم: Lagoon Table، La Brise، Fuego Grill، Palma Café.'),
+           ('ar', 'transport', 'فيه توصيل من المطار؟', 'ايوه، ممكن ترتيب توصيل من المطار بمصاريف إضافية.'),
+           ('ar', 'parking', 'فيه جراج؟', 'ايوه، فيه ركن سيارات للنزلاء.'),
+           ('ar', 'medical', 'فيه دكتور؟', 'ايوه، دكتور تحت الطلب 24 ساعة.'),
+           ('ar',
+            'sample',
+            'دي معلومات رسمية من ريكسوس؟',
+            'لا، دي بيانات تجريبية معمولة لمشروع تجريبي، مش معلومات رسمية من ريكسوس.')]},
+ {'name': 'Rixos Radamis Sharm El Sheikh',
+  'data_status': 'SAMPLE',
+  'cleanliness_score': 9.2,
+  'profile': {'description': 'A multi-zone resort concept in Sharm El Sheikh with accommodation suited to '
+                             'couples and families, a mix of pool and beach settings, and distinct dining '
+                             'and entertainment areas.',
+              'category': 'Luxury resort',
+              'star_rating': 5,
+              'highlights': ['Multiple resort zones',
+                             'Couple and family room options',
+                             'Beach and pool settings',
+                             'Dining and entertainment',
+                             'Cleanliness rating 9.2/10 (sample)',
+                             'Views: Beach Side View, Garden View, Pool View, Sea View'],
+              'check_in': '15:00',
+              'check_out': '12:00',
+              'reception_hours': '24-hour reception',
+              'accessibility': 'Accessibility arrangements differ by zone and room; confirm the specific '
+                               'route and accommodation.',
+              'services_text': 'Services at Rixos Radamis Sharm El Sheikh: Airport Transfers, Babysitting '
+                               "Service, Beach Club, Business Centre, Children's Pool, Concierge Desk, "
+                               'Conference Facilities, Daily Housekeeping, Diving and Snorkelling Centre, '
+                               'Doctor on Call, Evening Entertainment, Fitness Centre, Free Wi-Fi, Gift '
+                               "Shop, Guest Parking, In-Room Dining, Kids' Club, Laundry Service, Private "
+                               'Beach, Resort Shuttle, Restaurants and Bars, Spa and Wellness Centre, Sports '
+                               'Courts, Swimming Pools, Water Park, Water Sports Centre. Cleanliness rating '
+                               '(sample): 9.2/10. 24-hour reception. Location: Nabq Bay, Sharm El Sheikh. '
+                               'Best for families and groups who want entertainment and a lot of choice. '
+                               'Room views available: Beach Side View, Garden View, Pool View, Sea View.',
+              'website': None},
+  'services': [{'code': 'PRIVATE_BEACH',
+                'description': 'Indicative private beach service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '08:00-20:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SWIMMING_POOL',
+                'description': 'Indicative swimming pools service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '08:00-20:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'RESTAURANT',
+                'description': 'Indicative restaurants and bars service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SPA',
+                'description': 'Indicative spa and wellness centre service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': True,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'GYM',
+                'description': 'Indicative fitness centre service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'KIDS_CLUB',
+                'description': "Indicative kids' club service; operating arrangements vary seasonally.",
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'WATER_SPORTS',
+                'description': 'Indicative water sports centre service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': True,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'CONFERENCE_FACILITIES',
+                'description': None,
+                'location': None,
+                'hours': None,
+                'reservation_required': None,
+                'extra_charge': None,
+                'available': True},
+               {'code': 'PARKING',
+                'description': 'Indicative guest parking service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'KIDS_POOL',
+                'description': "Indicative children's pool service; operating arrangements vary seasonally.",
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '08:00-20:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'BEACH_CLUB',
+                'description': 'Indicative beach club service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '08:00-20:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'AQUA_PARK',
+                'description': 'Indicative water park service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'ROOM_SERVICE',
+                'description': 'Indicative in-room dining service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'CONCIERGE',
+                'description': 'Indicative concierge desk service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'LAUNDRY',
+                'description': 'Indicative laundry service service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'AIRPORT_TRANSFER',
+                'description': 'Indicative airport transfers service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'ENTERTAINMENT',
+                'description': 'Indicative evening entertainment service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SHUTTLE',
+                'description': 'Indicative resort shuttle service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SPORTS_COURTS',
+                'description': 'Indicative sports courts service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'WIFI_HOTEL',
+                'description': 'Free Wi-Fi in rooms and public areas.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '24 hours'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'HOUSEKEEPING',
+                'description': 'Daily room cleaning, fresh towels, and evening turndown on request.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'MEDICAL',
+                'description': 'Doctor on call and first-aid support, 24 hours.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '24 hours'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SHOP',
+                'description': 'Souvenirs, beachwear, and daily essentials.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'BUSINESS_CENTER',
+                'description': 'Printing, copying, and work space for guests.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'BABYSITTING',
+                'description': 'Babysitting on request with advance booking; extra charge.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': True,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'DIVING_CENTER',
+                'description': 'Red Sea diving and snorkelling trips with instructors; extra charge.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': True,
+                'extra_charge': True,
+                'available': True}],
+  'restaurants': [{'name': 'Tirana Market',
+                   'type': 'Buffet',
+                   'cuisine': 'International',
+                   'description': 'Tirana Market is a buffet venue at Rixos Radamis Sharm El Sheikh, serving '
+                                  'international in a relaxed resort setting. Menu, service times, and '
+                                  'inclusion in meal plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['BREAKFAST', 'DINNER'],
+                   'reservation_required': False,
+                   'extra_charge': False,
+                   'dress_code': 'Resort-smart attire'},
+                  {'name': 'Blue Planet Kitchen',
+                   'type': 'All-Day Dining',
+                   'cuisine': 'International and family favourites',
+                   'description': 'Blue Planet Kitchen is a all-day dining venue at Rixos Radamis Sharm El '
+                                  'Sheikh, serving international and family favourites in a relaxed resort '
+                                  'setting. Menu, service times, and inclusion in meal plans should be '
+                                  'confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['BREAKFAST', 'DINNER'],
+                   'reservation_required': False,
+                   'extra_charge': False,
+                   'dress_code': 'Resort-smart attire'},
+                  {'name': 'Lotus Room',
+                   'type': 'À La Carte',
+                   'cuisine': 'Asian-inspired',
+                   'description': 'Lotus Room is a à la carte venue at Rixos Radamis Sharm El Sheikh, '
+                                  'serving asian-inspired in a relaxed resort setting. Menu, service times, '
+                                  'and inclusion in meal plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['DINNER'],
+                   'reservation_required': True,
+                   'extra_charge': True,
+                   'dress_code': 'Resort-smart attire'},
+                  {'name': 'Saffron House',
+                   'type': 'À La Carte',
+                   'cuisine': 'Middle Eastern',
+                   'description': 'Saffron House is a à la carte venue at Rixos Radamis Sharm El Sheikh, '
+                                  'serving middle eastern in a relaxed resort setting. Menu, service times, '
+                                  'and inclusion in meal plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['DINNER'],
+                   'reservation_required': True,
+                   'extra_charge': True,
+                   'dress_code': 'Resort-smart attire'},
+                  {'name': 'Beachside Ember',
+                   'type': 'Beach Grill',
+                   'cuisine': 'Grilled seafood and vegetables',
+                   'description': 'Beachside Ember is a beach grill venue at Rixos Radamis Sharm El Sheikh, '
+                                  'serving grilled seafood and vegetables in a relaxed resort setting. Menu, '
+                                  'service times, and inclusion in meal plans should be confirmed with the '
+                                  'hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['DINNER'],
+                   'reservation_required': False,
+                   'extra_charge': True,
+                   'dress_code': 'Resort-smart attire'}],
+  'policies': [{'type': 'CHECK_IN',
+                'title': 'Arrival and departure',
+                'description': 'Check-in begins at 15:00 and check-out is by 12:00. Early arrival and late '
+                               'departure are subject to availability and may carry a charge.',
+                'conditions': {'check_in': '15:00', 'check_out': '12:00'}},
+               {'type': 'CANCELLATION',
+                'title': 'Cancellation',
+                'description': 'Flexible-rate bookings may be cancelled without charge until seven days '
+                               'before arrival. Later cancellation may incur a one-night charge; the booked '
+                               'rate terms take precedence.',
+                'conditions': {'late_fee': 'one night',
+                               'rate_plan_overrides': True,
+                               'free_cancellation_until_days': 7}},
+               {'type': 'MODIFICATION',
+                'title': 'Reservation changes',
+                'description': 'Reservation changes are subject to availability and the conditions of the '
+                               'selected rate. A change may alter the nightly price.',
+                'conditions': {'subject_to_availability': True}},
+               {'type': 'CHILDREN',
+                'title': 'Children and occupancy',
+                'description': 'Children are welcome. Maximum occupancy and child capacity vary by room '
+                               'type; each room category has its own listed capacity.',
+                'conditions': {'capacity_source': 'room_type'}},
+               {'type': 'EXTRA_BED',
+                'title': 'Extra beds and baby cots',
+                'description': 'Extra-bed and cot requests must be made in advance and are subject to room '
+                               'layout, availability, and any applicable charge.',
+                'conditions': {'pre_request': True}},
+               {'type': 'PETS',
+                'title': 'Pets',
+                'description': 'Pets are not accommodated, except where applicable law requires otherwise. '
+                               'Confirm service-animal arrangements directly with the hotel.',
+                'conditions': {'pets_allowed': False, 'service_animal_confirmation': True}},
+               {'type': 'SMOKING',
+                'title': 'Smoking',
+                'description': 'Guest rooms are non-smoking. Smoking is permitted only in designated outdoor '
+                               'areas where provided.',
+                'conditions': {'guest_rooms_smoking': False}},
+               {'type': 'DEPOSIT',
+                'title': 'Deposit and payment',
+                'description': 'A payment card may be requested to guarantee the stay, and a '
+                               'pre-authorisation may be taken at arrival. Actual requirements depend on the '
+                               'selected rate.',
+                'conditions': {'pre_authorisation': True, 'rate_plan_overrides': True}},
+               {'type': 'IDENTIFICATION',
+                'title': 'Guest identification',
+                'description': 'Each adult guest should present valid identification at check-in. '
+                               'Requirements for international guests may differ.',
+                'conditions': {'adult_identification': True}},
+               {'type': 'POOL',
+                'title': 'Pool and beach safety',
+                'description': 'Children must be supervised by a responsible adult in pool and beach areas. '
+                               'Facility hours and seasonal access are subject to posted notices.',
+                'conditions': {'children_supervision': True}},
+               {'type': 'DRESS_CODE',
+                'title': 'Restaurant dress',
+                'description': 'Resort-smart attire is requested in evening à la carte venues; swimwear is '
+                               'not suitable in indoor dining rooms.',
+                'conditions': {'evening_venues': 'resort-smart'}},
+               {'type': 'ACCESSIBILITY',
+                'title': 'Accessibility requests',
+                'description': 'Accessibility needs should be shared before arrival so the hotel can confirm '
+                               'the most suitable route, room, and assistance.',
+                'conditions': {'advance_notice_recommended': True}},
+               {'type': 'CLEANLINESS',
+                'title': 'Cleanliness and housekeeping',
+                'description': 'Rixos Radamis Sharm El Sheikh is rated 9.2 out of 10 for cleanliness (sample '
+                               'guest rating, not an official score). Rooms are cleaned every day and linens '
+                               'and towels are changed on request or every 3 days. Bathrooms and high-touch '
+                               'surfaces are disinfected at each service. Pools and the beach area are '
+                               'cleaned and checked every day, and restaurants follow food-safety rules with '
+                               'daily checks.',
+                'conditions': {'scale': 10, 'sample': True, 'cleanliness_score': 9.2}},
+               {'type': 'HYGIENE',
+                'title': 'Hygiene and safety',
+                'description': 'Hand sanitiser is available in public areas. Water and ice are treated. Pool '
+                               'water is tested several times a day. Staff follow daily hygiene checklists. '
+                               '(Sample data.)',
+                'conditions': {'pool_water_checks_per_day': 3}}],
+  'rooms': [{'name': 'Superior Room Tirana',
+             'name_ar': 'سوبيريور غرفة Tirana',
+             'view': 'Pool View',
+             'bed': '1 King Bed',
+             'size_sqm': 43.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Superior Room Tirana is a superior room in the luxury resort portfolio. The 43 '
+                            'm² layout has 1 bedroom and 1 bathroom, with 1 king bed. It accommodates up to '
+                            '2 adults and 1 children (3 guests total), with a pool view. The room includes '
+                            'an open sleeping and sitting area. Pool access, where offered, is through the '
+                            'linked facility or room feature. Layout, views, and amenities should be '
+                            'confirmed directly with the hotel.',
+             'description_ar': 'سوبيريور غرفة Tirana: 43 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة '
+                               'على المسبح. تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Family Room Tirana',
+             'name_ar': 'عائلية غرفة Tirana',
+             'view': 'Garden View',
+             'bed': '1 King Bed',
+             'size_sqm': 34.0,
+             'max_adults': 3,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Family Room Tirana is a family room in the luxury resort portfolio. The 34 m² '
+                            'layout has 1 bedroom and 1 bathroom, with 1 king bed. It accommodates up to 3 '
+                            'adults and 1 children (4 guests total), with a garden view. The room includes '
+                            'an open sleeping and sitting area. Pool access, where offered, is through the '
+                            'linked facility or room feature. Layout, views, and amenities should be '
+                            'confirmed directly with the hotel.',
+             'description_ar': 'عائلية غرفة Tirana: 34 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة على '
+                               'الحديقة. تتسع لحد 3 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 30},
+            {'name': 'Junior Suite Tirana',
+             'name_ar': 'جناح جونيور Tirana',
+             'view': 'Pool View',
+             'bed': '1 King Bed',
+             'size_sqm': 56.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Junior Suite Tirana is a junior suite suite in the luxury resort portfolio. The '
+                            '56 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It accommodates up '
+                            'to 2 adults and 1 children (3 guests total), with a pool view. The room '
+                            'includes a separate living area. Pool access, where offered, is through the '
+                            'linked facility or room feature. Layout, views, and amenities should be '
+                            'confirmed directly with the hotel.',
+             'description_ar': 'جناح جونيور Tirana: 56 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة على '
+                               'المسبح. تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. فيها ركنة جلوس منفصلة. '
+                               'بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Superior Room Blue Planet',
+             'name_ar': 'سوبيريور غرفة Blue Planet',
+             'view': 'Sea View',
+             'bed': '1 King Bed',
+             'size_sqm': 44.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Superior Room Blue Planet is a superior room in the luxury resort portfolio. '
+                            'The 44 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It accommodates '
+                            'up to 2 adults and 1 children (3 guests total), with a sea view. The room '
+                            'includes an open sleeping and sitting area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'سوبيريور غرفة Blue Planet: 44 متر مربع، سرير واحد كينج (سرير دبل كبير)، '
+                               'إطلالة بحرية (ع البحر). تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات '
+                               'تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Family Room Blue Planet',
+             'name_ar': 'عائلية غرفة Blue Planet',
+             'view': 'Pool View',
+             'bed': '1 King Bed',
+             'size_sqm': 42.0,
+             'max_adults': 3,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Family Room Blue Planet is a family room in the luxury resort portfolio. The 42 '
+                            'm² layout has 1 bedroom and 1 bathroom, with 1 king bed. It accommodates up to '
+                            '3 adults and 1 children (4 guests total), with a pool view. The room includes '
+                            'an open sleeping and sitting area. Pool access, where offered, is through the '
+                            'linked facility or room feature. Layout, views, and amenities should be '
+                            'confirmed directly with the hotel.',
+             'description_ar': 'عائلية غرفة Blue Planet: 42 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة '
+                               'على المسبح. تتسع لحد 3 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 30},
+            {'name': 'Junior Suite Blue Planet',
+             'name_ar': 'جناح جونيور Blue Planet',
+             'view': 'Sea View',
+             'bed': '1 King Bed',
+             'size_sqm': 63.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': False,
+             'description': 'Junior Suite Blue Planet is a junior suite suite in the luxury resort '
+                            'portfolio. The 63 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a sea view. '
+                            'The room includes a separate living area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'جناح جونيور Blue Planet: 63 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة '
+                               'بحرية (ع البحر). تتسع لحد 2 بالغين و1 أطفال. فيها ركنة جلوس منفصلة. بيانات '
+                               'تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Senior Suite Blue Planet',
+             'name_ar': 'جناح سينيور Blue Planet',
+             'view': 'Garden View',
+             'bed': '1 King Bed',
+             'size_sqm': 56.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Senior Suite Blue Planet is a suite suite in the luxury resort portfolio. The '
+                            '56 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It accommodates up '
+                            'to 2 adults and 1 children (3 guests total), with a garden view. The room '
+                            'includes a separate living area. Pool access, where offered, is through the '
+                            'linked facility or room feature. Layout, views, and amenities should be '
+                            'confirmed directly with the hotel.',
+             'description_ar': 'جناح سينيور Blue Planet: 56 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة '
+                               'على الحديقة. تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. فيها ركنة جلوس منفصلة. '
+                               'بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': '2 Bedroom Deluxe Suite',
+             'name_ar': 'غرفتين نوم ديلوكس جناح',
+             'view': 'Sea View',
+             'bed': '1 King Bed in Main Bedroom and Twin Beds in Second Bedroom',
+             'size_sqm': 72.0,
+             'max_adults': 4,
+             'max_children': 2,
+             'balcony': True,
+             'description': '2 Bedroom Deluxe Suite is a deluxe suite in the luxury resort portfolio. The 72 '
+                            'm² layout has 2 bedrooms and 2 bathrooms, with 1 king bed in main bedroom and '
+                            'twin beds in second bedroom. It accommodates up to 4 adults and 2 children (6 '
+                            'guests total), with a sea view. The room includes a separate living area and a '
+                            'dining area with a kitchenette. Pool access, where offered, is through the '
+                            'linked facility or room feature. Layout, views, and amenities should be '
+                            'confirmed directly with the hotel.',
+             'description_ar': 'غرفتين نوم ديلوكس جناح: 72 متر مربع، سرير كينج في غرفة النوم الرئيسية '
+                               'وسريرين في الغرف الإضافية، إطلالة بحرية (ع البحر). تتسع لحد 4 بالغين و2 '
+                               'أطفال. فيها بلكونة. فيها ركنة جلوس منفصلة. بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Superior Room Beach Side',
+             'name_ar': 'سوبيريور غرفة جنب الشاطئ',
+             'view': 'Beach Side View',
+             'bed': '1 King Bed',
+             'size_sqm': 41.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Superior Room Beach Side is a superior room in the luxury resort portfolio. The '
+                            '41 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It accommodates up '
+                            'to 2 adults and 1 children (3 guests total), with a beach side view. The room '
+                            'includes an open sleeping and sitting area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'سوبيريور غرفة جنب الشاطئ: 41 متر مربع، سرير واحد كينج (سرير دبل كبير)، '
+                               'إطلالة على الشاطئ (جنب البحر). تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. '
+                               'بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Deluxe Room Beach Side',
+             'name_ar': 'ديلوكس غرفة جنب الشاطئ',
+             'view': 'Beach Side View',
+             'bed': '1 King Bed',
+             'size_sqm': 34.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Deluxe Room Beach Side is a deluxe room in the luxury resort portfolio. The 34 '
+                            'm² layout has 1 bedroom and 1 bathroom, with 1 king bed. It accommodates up to '
+                            '2 adults and 1 children (3 guests total), with a beach side view. The room '
+                            'includes an open sleeping and sitting area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'ديلوكس غرفة جنب الشاطئ: 34 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة '
+                               'على الشاطئ (جنب البحر). تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات '
+                               'تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Premium Room Beach Side',
+             'name_ar': 'بريميوم غرفة جنب الشاطئ',
+             'view': 'Beach Side View',
+             'bed': '1 King Bed',
+             'size_sqm': 36.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': False,
+             'description': 'Premium Room Beach Side is a premium room in the luxury resort portfolio. The '
+                            '36 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It accommodates up '
+                            'to 2 adults and 1 children (3 guests total), with a beach side view. The room '
+                            'includes an open sleeping and sitting area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'بريميوم غرفة جنب الشاطئ: 36 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة '
+                               'على الشاطئ (جنب البحر). تتسع لحد 2 بالغين و1 أطفال. بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Junior Suite Beach Side',
+             'name_ar': 'جناح جونيور جنب الشاطئ',
+             'view': 'Beach Side View',
+             'bed': '1 King Bed',
+             'size_sqm': 61.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Junior Suite Beach Side is a junior suite suite in the luxury resort portfolio. '
+                            'The 61 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It accommodates '
+                            'up to 2 adults and 1 children (3 guests total), with a beach side view. The '
+                            'room includes a separate living area. Pool access, where offered, is through '
+                            'the linked facility or room feature. Layout, views, and amenities should be '
+                            'confirmed directly with the hotel.',
+             'description_ar': 'جناح جونيور جنب الشاطئ: 61 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة '
+                               'على الشاطئ (جنب البحر). تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. فيها ركنة '
+                               'جلوس منفصلة. بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Senior Suite Beach Side',
+             'name_ar': 'جناح سينيور جنب الشاطئ',
+             'view': 'Beach Side View',
+             'bed': '1 King Bed',
+             'size_sqm': 61.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Senior Suite Beach Side is a suite suite in the luxury resort portfolio. The 61 '
+                            'm² layout has 1 bedroom and 1 bathroom, with 1 king bed. It accommodates up to '
+                            '2 adults and 1 children (3 guests total), with a beach side view. The room '
+                            'includes a separate living area. Pool access, where offered, is through the '
+                            'linked facility or room feature. Layout, views, and amenities should be '
+                            'confirmed directly with the hotel.',
+             'description_ar': 'جناح سينيور جنب الشاطئ: 61 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة '
+                               'على الشاطئ (جنب البحر). تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. فيها ركنة '
+                               'جلوس منفصلة. بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Executive Suite Beach Side',
+             'name_ar': 'إكزكتيف جناح جنب الشاطئ',
+             'view': 'Beach Side View',
+             'bed': '1 King Bed',
+             'size_sqm': 63.0,
+             'max_adults': 3,
+             'max_children': 1,
+             'balcony': False,
+             'description': 'Executive Suite Beach Side is a executive suite in the luxury resort portfolio. '
+                            'The 63 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It accommodates '
+                            'up to 3 adults and 1 children (4 guests total), with a beach side view. The '
+                            'room includes a separate living area. Pool access, where offered, is through '
+                            'the linked facility or room feature. Layout, views, and amenities should be '
+                            'confirmed directly with the hotel.',
+             'description_ar': 'إكزكتيف جناح جنب الشاطئ: 63 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة '
+                               'على الشاطئ (جنب البحر). تتسع لحد 3 بالغين و1 أطفال. فيها ركنة جلوس منفصلة. '
+                               'بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Queen Suite Beach Side',
+             'name_ar': 'كوين جناح جنب الشاطئ',
+             'view': 'Beach Side View',
+             'bed': '1 King Bed',
+             'size_sqm': 62.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Queen Suite Beach Side is a suite suite in the luxury resort portfolio. The 62 '
+                            'm² layout has 1 bedroom and 1 bathroom, with 1 king bed. It accommodates up to '
+                            '2 adults and 1 children (3 guests total), with a beach side view. The room '
+                            'includes a separate living area. Pool access, where offered, is through the '
+                            'linked facility or room feature. Layout, views, and amenities should be '
+                            'confirmed directly with the hotel.',
+             'description_ar': 'كوين جناح جنب الشاطئ: 62 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة '
+                               'على الشاطئ (جنب البحر). تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. فيها ركنة '
+                               'جلوس منفصلة. بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Presidential Suite Beach Side',
+             'name_ar': 'جناح رئاسي جنب الشاطئ',
+             'view': 'Beach Side View',
+             'bed': '1 King Bed',
+             'size_sqm': 85.0,
+             'max_adults': 3,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Presidential Suite Beach Side is a presidential suite in the luxury resort '
+                            'portfolio. The 85 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 3 adults and 1 children (4 guests total), with a beach side '
+                            'view. The room includes a separate living area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'جناح رئاسي جنب الشاطئ: 85 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة '
+                               'على الشاطئ (جنب البحر). تتسع لحد 3 بالغين و1 أطفال. فيها بلكونة. فيها ركنة '
+                               'جلوس منفصلة. بيانات تجريبية للمشروع.',
+             'units': 2},
+            {'name': 'Royal Suite Beach Side',
+             'name_ar': 'جناح ملكي جنب الشاطئ',
+             'view': 'Beach Side View',
+             'bed': '1 King Bed',
+             'size_sqm': 84.0,
+             'max_adults': 3,
+             'max_children': 1,
+             'balcony': False,
+             'description': 'Royal Suite Beach Side is a royal suite in the luxury resort portfolio. The 84 '
+                            'm² layout has 1 bedroom and 1 bathroom, with 1 king bed. It accommodates up to '
+                            '3 adults and 1 children (4 guests total), with a beach side view. The room '
+                            'includes a separate living area. Pool access, where offered, is through the '
+                            'linked facility or room feature. Layout, views, and amenities should be '
+                            'confirmed directly with the hotel.',
+             'description_ar': 'جناح ملكي جنب الشاطئ: 84 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة '
+                               'على الشاطئ (جنب البحر). تتسع لحد 3 بالغين و1 أطفال. فيها ركنة جلوس منفصلة. '
+                               'بيانات تجريبية للمشروع.',
+             'units': 2},
+            {'name': 'Superior Room Sea View Twin Beds',
+             'name_ar': 'سوبيريور غرفة سريرين منفصلين إطلالة على البحر',
+             'view': 'Sea View',
+             'bed': '2 Twin Beds',
+             'size_sqm': 38.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Superior Room Sea View Twin Beds is a superior room in the luxury beachfront '
+                            'resort portfolio. The 38 m² layout has 1 bedroom and 1 bathroom, with 2 twin '
+                            'beds. It accommodates up to 2 adults and 1 children (3 guests total), with a '
+                            'sea view. Layout, views, and amenities should be confirmed directly with the '
+                            'hotel.',
+             'description_ar': 'سوبيريور غرفة سريرين منفصلين: 38 متر مربع، سريرين منفصلين، إطلالة على البحر. '
+                               'تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Deluxe Room Pool View Twin Beds',
+             'name_ar': 'ديلوكس غرفة سريرين منفصلين إطلالة على المسبح',
+             'view': 'Pool View',
+             'bed': '2 Twin Beds',
+             'size_sqm': 40.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Deluxe Room Pool View Twin Beds is a deluxe room in the luxury beachfront '
+                            'resort portfolio. The 40 m² layout has 1 bedroom and 1 bathroom, with 2 twin '
+                            'beds. It accommodates up to 2 adults and 1 children (3 guests total), with a '
+                            'pool view. Layout, views, and amenities should be confirmed directly with the '
+                            'hotel.',
+             'description_ar': 'ديلوكس غرفة سريرين منفصلين: 40 متر مربع، سريرين منفصلين، إطلالة على المسبح. '
+                               'تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Standard Room Garden View Twin Beds',
+             'name_ar': 'ستاندرد غرفة سريرين منفصلين إطلالة على الحديقة',
+             'view': 'Garden View',
+             'bed': '2 Twin Beds',
+             'size_sqm': 35.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Standard Room Garden View Twin Beds is a standard room in the luxury beachfront '
+                            'resort portfolio. The 35 m² layout has 1 bedroom and 1 bathroom, with 2 twin '
+                            'beds. It accommodates up to 2 adults and 1 children (3 guests total), with a '
+                            'garden view. Layout, views, and amenities should be confirmed directly with the '
+                            'hotel.',
+             'description_ar': 'ستاندرد غرفة سريرين منفصلين: 35 متر مربع، سريرين منفصلين، إطلالة على '
+                               'الحديقة. تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 25}],
+  'faqs': [('en',
+            'rooms',
+            'Which room types can I compare?',
+            'I can compare the room categories, occupancy, layout, outlook, and registered amenities shown '
+            'for this property.'),
+           ('en',
+            'family',
+            'Which rooms suit a family?',
+            'Room suitability depends on the registered adult and child capacity. Share your party size and '
+            'I can narrow the options.'),
+           ('en',
+            'rates',
+            'What is included in the rate?',
+            'Inclusions depend on the selected rate plan. The plan lists its meal basis, included services, '
+            'and conditions.'),
+           ('en',
+            'availability',
+            'Can you check availability?',
+            'Yes. Please share your check-in and check-out dates, number of adults, children, and rooms '
+            'required.'),
+           ('en',
+            'policies',
+            'What time is check-in?',
+            'The listed check-in time is indicative; please confirm current arrangements with the hotel.'),
+           ('en',
+            'facilities',
+            'What facilities are available?',
+            'Facilities vary by property. I can share the facilities linked to the hotel you select.'),
+           ('en',
+            'dining',
+            'Do I need to reserve a restaurant?',
+            'Reservation conditions vary by venue and are shown with each restaurant where specified.'),
+           ('en',
+            'offers',
+            'Can an offer be combined with another offer?',
+            'Combination rules are shown on each offer when the hotel has supplied them.'),
+           ('en',
+            'contact',
+            'Can you give me the official hotel contact?',
+            'Official contact details are not yet confirmed. Please use a contact channel published by the '
+            'hotel.'),
+           ('en',
+            'transport',
+            'Can you arrange airport transportation?',
+            'Transport options depend on the selected property. Service information is indicative and should '
+            'be confirmed with the hotel.'),
+           ('ar',
+            'rooms',
+            'ما أنواع الغرف التي يمكنني مقارنتها؟',
+            'يمكنني مقارنة فئات الغرف والسعة والتصميم والإطلالة والميزات المسجلة لهذا الفندق.'),
+           ('ar',
+            'family',
+            'ما الغرف المناسبة للعائلات؟',
+            'تعتمد ملاءمة الغرفة على السعة المسجلة للبالغين والأطفال. اذكر عدد أفراد مجموعتك لأساعدك في '
+            'تحديد الخيارات.'),
+           ('ar',
+            'rates',
+            'ما الذي يشمله السعر؟',
+            'تختلف المزايا حسب خطة السعر. توضح الخطة نوع الوجبات والخدمات المشمولة والشروط.'),
+           ('ar',
+            'availability',
+            'هل يمكنكم التحقق من التوافر؟',
+            'نعم. أرسل تاريخي الوصول والمغادرة وعدد البالغين والأطفال والغرف المطلوبة.'),
+           ('ar',
+            'policies',
+            'ما موعد تسجيل الوصول؟',
+            'موعد تسجيل الوصول المدرج إرشادي؛ يُرجى تأكيد الترتيبات الحالية مع الفندق.'),
+           ('ar',
+            'facilities',
+            'ما المرافق المتاحة؟',
+            'تختلف المرافق حسب الفندق. يمكنني عرض المرافق المرتبطة بالفرع الذي تختاره.'),
+           ('ar',
+            'dining',
+            'هل أحتاج إلى حجز المطعم؟',
+            'تختلف شروط الحجز حسب المطعم، وتظهر عند توفرها في معلومات كل مطعم.'),
+           ('ar',
+            'offers',
+            'هل يمكن الجمع بين عرضين؟',
+            'تُعرض قواعد الجمع ضمن كل عرض عندما تكون مسجلة لدى الفندق.'),
+           ('ar',
+            'contact',
+            'هل يمكنكم تزويدي بجهة الاتصال الرسمية؟',
+            'بيانات الاتصال الرسمية غير مؤكدة بعد. يُرجى استخدام وسيلة اتصال منشورة من الفندق.'),
+           ('ar',
+            'transport',
+            'هل يمكن ترتيب النقل من المطار؟',
+            'تختلف خيارات النقل حسب الفندق. معلومات الخدمة إرشادية ويجب تأكيدها مع الفندق.'),
+           ('en',
+            'cleanliness',
+            'How clean is the hotel?',
+            'Rixos Radamis Sharm El Sheikh is rated 9.2 out of 10 for cleanliness (sample guest rating, not '
+            'an official score). Rooms are cleaned every day and linens and towels are changed on request or '
+            'every 3 days. Bathrooms and high-touch surfaces are disinfected at each service. Pools and the '
+            'beach area are cleaned and checked every day, and restaurants follow food-safety rules with '
+            'daily checks.'),
+           ('en',
+            'cleanliness',
+            'How often are the rooms cleaned?',
+            'Rooms are cleaned every day. Fresh towels and linen are provided on request, and linen is '
+            'changed every 3 days.'),
+           ('en',
+            'services',
+            'What services and facilities are available?',
+            'Rixos Radamis Sharm El Sheikh offers: Airport Transfers, Babysitting Service, Beach Club, '
+            "Business Centre, Children's Pool, Concierge Desk, Conference Facilities, Daily Housekeeping, "
+            'Diving and Snorkelling Centre, Doctor on Call, Evening Entertainment, Fitness Centre, Free '
+            "Wi-Fi, Gift Shop, Guest Parking, In-Room Dining, Kids' Club, Laundry Service, Private Beach, "
+            'Resort Shuttle, Restaurants and Bars, Spa and Wellness Centre, Sports Courts, Swimming Pools, '
+            'Water Park, Water Sports Centre.'),
+           ('en',
+            'views',
+            'Which room views are available?',
+            'Rixos Radamis Sharm El Sheikh has rooms with these views: Beach Side View, Garden View, Pool '
+            'View, Sea View. Ask me about a specific view and I will list the rooms.'),
+           ('en',
+            'views',
+            'Do you have sea view rooms?',
+            'Yes. Sea view rooms: Superior Room Blue Planet, Junior Suite Blue Planet, 2 Bedroom Deluxe '
+            'Suite, Superior Room Beach Side, Deluxe Room Beach Side, Premium Room Beach Side, Junior Suite '
+            'Beach Side, Senior Suite Beach Side, Executive Suite Beach Side, Queen Suite Beach Side, '
+            'Presidential Suite Beach Side, Royal Suite Beach Side.'),
+           ('en',
+            'views',
+            'Do you have garden view rooms?',
+            'Yes. Garden view rooms: Family Room Tirana, Senior Suite Blue Planet.'),
+           ('en',
+            'views',
+            'Do you have pool view rooms?',
+            'Yes. Pool view rooms: Superior Room Tirana, Junior Suite Tirana, Family Room Blue Planet.'),
+           ('en',
+            'location',
+            'Where is the hotel?',
+            'Rixos Radamis Sharm El Sheikh is in Sharm El Sheikh (Nabq Bay, Sharm El Sheikh).'),
+           ('en',
+            'best_for',
+            'Who is this hotel best for?',
+            'Rixos Radamis Sharm El Sheikh suits families and groups who want entertainment and a lot of '
+            'choice.'),
+           ('en', 'wifi', 'Is Wi-Fi free?', 'Yes. Free Wi-Fi is available in rooms and public areas.'),
+           ('en',
+            'beach',
+            'Is there a beach?',
+            'Yes. Rixos Radamis Sharm El Sheikh has a beach area with loungers; some services like water '
+            'sports cost extra.'),
+           ('en', 'pool', 'Does the hotel have a swimming pool?', "Yes. There is also a children's pool."),
+           ('en',
+            'kids',
+            'Is the hotel good for children?',
+            "Yes. There is a kids club and a children's pool."),
+           ('en', 'spa', 'Is there a spa or gym?', 'Yes. Spa and wellness centre. Fitness centre.'),
+           ('en',
+            'dining',
+            'What restaurants are there?',
+            'Restaurants: Tirana Market (International), Blue Planet Kitchen (International and family '
+            'favourites), Lotus Room (Asian-inspired), Saffron House (Middle Eastern), Beachside Ember '
+            '(Grilled seafood and vegetables).'),
+           ('en',
+            'transport',
+            'Do you offer airport transfer?',
+            'Yes, airport transfer can be arranged for an extra charge.'),
+           ('en', 'parking', 'Is there parking?', 'Yes, guest parking is available.'),
+           ('en', 'medical', 'Is there a doctor?', 'A doctor is on call 24 hours.'),
+           ('en',
+            'sample',
+            'Is this official Rixos information?',
+            'No. This is sample data made for a demo project, not official Rixos information.'),
+           ('ar',
+            'cleanliness',
+            'النظافة عندكم عاملة إزاي؟',
+            'تقييم النظافة في Rixos Radamis Sharm El Sheikh حوالي 9.2 من 10 (تقييم تجريبي مش رسمي). الغرف '
+            'بتتنضف كل يوم، والفوط والمفروشات بتتغير حسب الطلب أو كل 3 أيام، والحمامات والأسطح بتتعقم، '
+            'والمسابح والشاطئ بيتنضفوا ويتراجعوا كل يوم.'),
+           ('ar',
+            'cleanliness',
+            'الغرف بتتنضف كام مرة؟',
+            'الغرف بتتنضف كل يوم، ولو عايز فوط جديدة في أي وقت اطلبها من الاستقبال.'),
+           ('ar',
+            'services',
+            'ايه الخدمات والمرافق المتاحة؟',
+            'في Rixos Radamis Sharm El Sheikh متاح: Conference Facilities، أكوا بارك، بيتش كلوب، بيزنس سنتر، '
+            'ترفيه ليلي، توصيل من وإلى المطار، جيم، خدمة غرف، دكتور تحت الطلب، رعاية أطفال، ركن سيارات، '
+            'رياضات مائية، سبا، شاتل داخلي، شاطئ خاص، غطس وسنوركلينج، كونسيرج، محل هدايا، مسابح، مسبح أطفال، '
+            'مطاعم وبارات، مغسلة، ملاعب، نادي أطفال، نظافة يومية للغرف، واي فاي مجاني.'),
+           ('ar',
+            'views',
+            'ايه الاطلالات المتاحة للغرف؟',
+            'في Rixos Radamis Sharm El Sheikh فيه غرف بإطلالات: إطلالة بحرية (ع البحر)، إطلالة على الحديقة، '
+            'إطلالة على الشاطئ (جنب البحر)، إطلالة على المسبح. اسألني عن إطلالة معينة وأقولك الغرف.'),
+           ('ar',
+            'views',
+            'فيه غرف ع البحر؟',
+            'ايوه، غرف إطلالة بحرية: سوبيريور غرفة Blue Planet، جناح جونيور Blue Planet، غرفتين نوم ديلوكس '
+            'جناح، سوبيريور غرفة جنب الشاطئ، ديلوكس غرفة جنب الشاطئ، بريميوم غرفة جنب الشاطئ، جناح جونيور '
+            'جنب الشاطئ، جناح سينيور جنب الشاطئ، إكزكتيف جناح جنب الشاطئ، كوين جناح جنب الشاطئ، جناح رئاسي '
+            'جنب الشاطئ، جناح ملكي جنب الشاطئ.'),
+           ('ar',
+            'views',
+            'فيه غرف اطلالة حديقة؟',
+            'ايوه، غرف إطلالة حديقة: عائلية غرفة Tirana، جناح سينيور Blue Planet.'),
+           ('ar',
+            'views',
+            'فيه غرف اطلالة مسبح؟',
+            'ايوه، غرف إطلالة مسبح: سوبيريور غرفة Tirana، جناح جونيور Tirana، عائلية غرفة Blue Planet.'),
+           ('ar',
+            'location',
+            'الفندق فين؟',
+            'Rixos Radamis Sharm El Sheikh في شرم الشيخ (خليج نبق، شرم الشيخ).'),
+           ('ar',
+            'best_for',
+            'الفندق ده مناسب لمين؟',
+            'Rixos Radamis Sharm El Sheikh مناسب لـ العائلات والمجموعات اللي عايزة ترفيه واختيارات كتير.'),
+           ('ar', 'wifi', 'الواي فاي مجاني؟', 'ايوه، الواي فاي مجاني في الغرف والأماكن العامة.'),
+           ('ar',
+            'beach',
+            'فيه شاطئ؟',
+            'ايوه، فيه شاطئ بشماسي وكراسي، وبعض الأنشطة زي الرياضات المائية بمصاريف إضافية.'),
+           ('ar', 'pool', 'فيه مسبح؟', 'ايوه، فيه مسابح ومسبح للأطفال.'),
+           ('ar', 'kids', 'الفندق مناسب للأطفال؟', 'ايوه، فيه نادي أطفال ومسبح للأطفال.'),
+           ('ar', 'spa', 'فيه سبا أو جيم؟', 'ايوه، سبا ومركز صحي. وجيم.'),
+           ('ar',
+            'dining',
+            'ايه المطاعم الموجودة؟',
+            'المطاعم: Tirana Market، Blue Planet Kitchen، Lotus Room، Saffron House، Beachside Ember.'),
+           ('ar', 'transport', 'فيه توصيل من المطار؟', 'ايوه، ممكن ترتيب توصيل من المطار بمصاريف إضافية.'),
+           ('ar', 'parking', 'فيه جراج؟', 'ايوه، فيه ركن سيارات للنزلاء.'),
+           ('ar', 'medical', 'فيه دكتور؟', 'ايوه، دكتور تحت الطلب 24 ساعة.'),
+           ('ar',
+            'sample',
+            'دي معلومات رسمية من ريكسوس؟',
+            'لا، دي بيانات تجريبية معمولة لمشروع تجريبي، مش معلومات رسمية من ريكسوس.')]},
+ {'name': 'Rixos Sharm El Sheikh',
+  'data_status': 'SAMPLE',
+  'cleanliness_score': 9.4,
+  'profile': {'description': 'A Red Sea resort concept in Nabq Bay with contemporary rooms and suites, '
+                             'landscaped pool areas, beach recreation, wellness, and evening entertainment.',
+              'category': 'Luxury Red Sea resort',
+              'star_rating': 5,
+              'highlights': ['Nabq Bay setting',
+                             'Pool and beach recreation',
+                             'Wellness',
+                             'Evening entertainment',
+                             'Cleanliness rating 9.4/10 (sample)',
+                             'Views: Garden View, Pool View, Sea View'],
+              'check_in': '15:00',
+              'check_out': '12:00',
+              'reception_hours': '24-hour reception',
+              'accessibility': 'Accessibility features vary by accommodation; contact the hotel to confirm '
+                               'requirements.',
+              'services_text': 'Services at Rixos Sharm El Sheikh: Airport Transfers, Babysitting Service, '
+                               "Business Centre, Children's Pool, Concierge Desk, Daily Housekeeping, Diving "
+                               'and Snorkelling Centre, Doctor on Call, Evening Entertainment, Fitness '
+                               "Centre, Free Wi-Fi, Gift Shop, Guest Parking, In-Room Dining, Kids' Club, "
+                               'Laundry Service, Private Beach, Restaurants and Bars, Spa and Wellness '
+                               'Centre, Sports Courts, Swimming Pools, Water Sports Centre. Cleanliness '
+                               'rating (sample): 9.4/10. 24-hour reception. Location: Nabq Bay, Sharm El '
+                               'Sheikh. Best for couples and guests who like wellness and evening '
+                               'entertainment. Room views available: Garden View, Pool View, Sea View.',
+              'website': None},
+  'services': [{'code': 'PRIVATE_BEACH',
+                'description': 'Indicative private beach service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '08:00-20:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SWIMMING_POOL',
+                'description': 'Indicative swimming pools service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '08:00-20:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'RESTAURANT',
+                'description': 'Indicative restaurants and bars service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SPA',
+                'description': 'Indicative spa and wellness centre service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': True,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'GYM',
+                'description': 'Indicative fitness centre service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'KIDS_CLUB',
+                'description': "Indicative kids' club service; operating arrangements vary seasonally.",
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'WATER_SPORTS',
+                'description': 'Indicative water sports centre service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': True,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'PARKING',
+                'description': 'Indicative guest parking service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'KIDS_POOL',
+                'description': "Indicative children's pool service; operating arrangements vary seasonally.",
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '08:00-20:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'ROOM_SERVICE',
+                'description': 'Indicative in-room dining service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'CONCIERGE',
+                'description': 'Indicative concierge desk service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'AIRPORT_TRANSFER',
+                'description': 'Indicative airport transfers service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'ENTERTAINMENT',
+                'description': 'Indicative evening entertainment service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SPORTS_COURTS',
+                'description': 'Indicative sports courts service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'WIFI_HOTEL',
+                'description': 'Free Wi-Fi in rooms and public areas.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '24 hours'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'HOUSEKEEPING',
+                'description': 'Daily room cleaning, fresh towels, and evening turndown on request.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'MEDICAL',
+                'description': 'Doctor on call and first-aid support, 24 hours.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '24 hours'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SHOP',
+                'description': 'Souvenirs, beachwear, and daily essentials.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'BUSINESS_CENTER',
+                'description': 'Printing, copying, and work space for guests.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'BABYSITTING',
+                'description': 'Babysitting on request with advance booking; extra charge.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': True,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'DIVING_CENTER',
+                'description': 'Red Sea diving and snorkelling trips with instructors; extra charge.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': True,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'LAUNDRY',
+                'description': 'Laundry and pressing service; additional charges may apply.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': True,
+                'available': True}],
+  'restaurants': [{'name': 'The Reef Table',
+                   'type': 'Buffet',
+                   'cuisine': 'International',
+                   'description': 'The Reef Table is a buffet venue at Rixos Sharm El Sheikh, serving '
+                                  'international in a relaxed resort setting. Menu, service times, and '
+                                  'inclusion in meal plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['BREAKFAST', 'DINNER'],
+                   'reservation_required': False,
+                   'extra_charge': False,
+                   'dress_code': 'Resort-smart attire'},
+                  {'name': 'Lalezar Kitchen',
+                   'type': 'À La Carte',
+                   'cuisine': 'Turkish and Mediterranean',
+                   'description': 'Lalezar Kitchen is a à la carte venue at Rixos Sharm El Sheikh, serving '
+                                  'turkish and mediterranean in a relaxed resort setting. Menu, service '
+                                  'times, and inclusion in meal plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['DINNER'],
+                   'reservation_required': True,
+                   'extra_charge': True,
+                   'dress_code': 'Resort-smart attire'},
+                  {'name': 'Coral Grill',
+                   'type': 'Grill',
+                   'cuisine': 'Seafood and grill',
+                   'description': 'Coral Grill is a grill venue at Rixos Sharm El Sheikh, serving seafood '
+                                  'and grill in a relaxed resort setting. Menu, service times, and inclusion '
+                                  'in meal plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['DINNER'],
+                   'reservation_required': False,
+                   'extra_charge': True,
+                   'dress_code': 'Resort-smart attire'},
+                  {'name': 'Sunset Lounge',
+                   'type': 'Lounge',
+                   'cuisine': 'Drinks and light bites',
+                   'description': 'Sunset Lounge is a lounge venue at Rixos Sharm El Sheikh, serving drinks '
+                                  'and light bites in a relaxed resort setting. Menu, service times, and '
+                                  'inclusion in meal plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['DINNER'],
+                   'reservation_required': False,
+                   'extra_charge': True,
+                   'dress_code': 'Resort-smart attire'}],
+  'policies': [{'type': 'CHECK_IN',
+                'title': 'Arrival and departure',
+                'description': 'Check-in begins at 15:00 and check-out is by 12:00. Early arrival and late '
+                               'departure are subject to availability and may carry a charge.',
+                'conditions': {'check_in': '15:00', 'check_out': '12:00'}},
+               {'type': 'CANCELLATION',
+                'title': 'Cancellation',
+                'description': 'Flexible-rate bookings may be cancelled without charge until seven days '
+                               'before arrival. Later cancellation may incur a one-night charge; the booked '
+                               'rate terms take precedence.',
+                'conditions': {'late_fee': 'one night',
+                               'rate_plan_overrides': True,
+                               'free_cancellation_until_days': 7}},
+               {'type': 'MODIFICATION',
+                'title': 'Reservation changes',
+                'description': 'Reservation changes are subject to availability and the conditions of the '
+                               'selected rate. A change may alter the nightly price.',
+                'conditions': {'subject_to_availability': True}},
+               {'type': 'CHILDREN',
+                'title': 'Children and occupancy',
+                'description': 'Children are welcome. Maximum occupancy and child capacity vary by room '
+                               'type; each room category has its own listed capacity.',
+                'conditions': {'capacity_source': 'room_type'}},
+               {'type': 'EXTRA_BED',
+                'title': 'Extra beds and baby cots',
+                'description': 'Extra-bed and cot requests must be made in advance and are subject to room '
+                               'layout, availability, and any applicable charge.',
+                'conditions': {'pre_request': True}},
+               {'type': 'PETS',
+                'title': 'Pets',
+                'description': 'Pets are not accommodated, except where applicable law requires otherwise. '
+                               'Confirm service-animal arrangements directly with the hotel.',
+                'conditions': {'pets_allowed': False, 'service_animal_confirmation': True}},
+               {'type': 'SMOKING',
+                'title': 'Smoking',
+                'description': 'Guest rooms are non-smoking. Smoking is permitted only in designated outdoor '
+                               'areas where provided.',
+                'conditions': {'guest_rooms_smoking': False}},
+               {'type': 'DEPOSIT',
+                'title': 'Deposit and payment',
+                'description': 'A payment card may be requested to guarantee the stay, and a '
+                               'pre-authorisation may be taken at arrival. Actual requirements depend on the '
+                               'selected rate.',
+                'conditions': {'pre_authorisation': True, 'rate_plan_overrides': True}},
+               {'type': 'IDENTIFICATION',
+                'title': 'Guest identification',
+                'description': 'Each adult guest should present valid identification at check-in. '
+                               'Requirements for international guests may differ.',
+                'conditions': {'adult_identification': True}},
+               {'type': 'POOL',
+                'title': 'Pool and beach safety',
+                'description': 'Children must be supervised by a responsible adult in pool and beach areas. '
+                               'Facility hours and seasonal access are subject to posted notices.',
+                'conditions': {'children_supervision': True}},
+               {'type': 'DRESS_CODE',
+                'title': 'Restaurant dress',
+                'description': 'Resort-smart attire is requested in evening à la carte venues; swimwear is '
+                               'not suitable in indoor dining rooms.',
+                'conditions': {'evening_venues': 'resort-smart'}},
+               {'type': 'ACCESSIBILITY',
+                'title': 'Accessibility requests',
+                'description': 'Accessibility needs should be shared before arrival so the hotel can confirm '
+                               'the most suitable route, room, and assistance.',
+                'conditions': {'advance_notice_recommended': True}},
+               {'type': 'CLEANLINESS',
+                'title': 'Cleanliness and housekeeping',
+                'description': 'Rixos Sharm El Sheikh is rated 9.4 out of 10 for cleanliness (sample guest '
+                               'rating, not an official score). Rooms are cleaned every day and linens and '
+                               'towels are changed on request or every 3 days. Bathrooms and high-touch '
+                               'surfaces are disinfected at each service. Pools and the beach area are '
+                               'cleaned and checked every day, and restaurants follow food-safety rules with '
+                               'daily checks.',
+                'conditions': {'scale': 10, 'sample': True, 'cleanliness_score': 9.4}},
+               {'type': 'HYGIENE',
+                'title': 'Hygiene and safety',
+                'description': 'Hand sanitiser is available in public areas. Water and ice are treated. Pool '
+                               'water is tested several times a day. Staff follow daily hygiene checklists. '
+                               '(Sample data.)',
+                'conditions': {'pool_water_checks_per_day': 3}}],
+  'rooms': [{'name': 'Standard Room Garden View',
+             'name_ar': 'ستاندرد غرفة إطلالة على الحديقة',
+             'view': 'Garden View',
+             'bed': '1 King Bed',
+             'size_sqm': 35.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Standard Room Garden View is a standard room in the luxury red sea resort '
+                            'portfolio. The 35 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a garden '
+                            'view. The room includes an open sleeping and sitting area. Pool access, where '
+                            'offered, is through the linked facility or room feature. Layout, views, and '
+                            'amenities should be confirmed directly with the hotel.',
+             'description_ar': 'ستاندرد غرفة إطلالة على الحديقة: 35 متر مربع، سرير واحد كينج (سرير دبل '
+                               'كبير)، إطلالة على الحديقة. تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات '
+                               'تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Deluxe Room Sea View',
+             'name_ar': 'ديلوكس غرفة إطلالة بحرية',
+             'view': 'Sea View',
+             'bed': '1 King Bed',
+             'size_sqm': 36.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': False,
+             'description': 'Deluxe Room Sea View is a deluxe room in the luxury red sea resort portfolio. '
+                            'The 36 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It accommodates '
+                            'up to 2 adults and 1 children (3 guests total), with a sea view. The room '
+                            'includes an open sleeping and sitting area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'ديلوكس غرفة إطلالة بحرية: 36 متر مربع، سرير واحد كينج (سرير دبل كبير)، '
+                               'إطلالة بحرية (ع البحر). تتسع لحد 2 بالغين و1 أطفال. بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Premium Room Pool View',
+             'name_ar': 'بريميوم غرفة إطلالة على المسبح',
+             'view': 'Pool View',
+             'bed': '1 King Bed',
+             'size_sqm': 38.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Premium Room Pool View is a premium room in the luxury red sea resort '
+                            'portfolio. The 38 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a pool view. '
+                            'The room includes an open sleeping and sitting area. Pool access, where '
+                            'offered, is through the linked facility or room feature. Layout, views, and '
+                            'amenities should be confirmed directly with the hotel.',
+             'description_ar': 'بريميوم غرفة إطلالة على المسبح: 38 متر مربع، سرير واحد كينج (سرير دبل كبير)، '
+                               'إطلالة على المسبح. تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية '
+                               'للمشروع.',
+             'units': 25},
+            {'name': 'Junior Suite Sea View',
+             'name_ar': 'جناح جونيور إطلالة بحرية',
+             'view': 'Sea View',
+             'bed': '1 King Bed',
+             'size_sqm': 52.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Junior Suite Sea View is a junior suite suite in the luxury red sea resort '
+                            'portfolio. The 52 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a sea view. '
+                            'The room includes a separate living area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'جناح جونيور إطلالة بحرية: 52 متر مربع، سرير واحد كينج (سرير دبل كبير)، '
+                               'إطلالة بحرية (ع البحر). تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. فيها ركنة '
+                               'جلوس منفصلة. بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'One Bedroom Garden Suite',
+             'name_ar': 'غرفة نوم واحدة حديقة جناح',
+             'view': 'Pool View',
+             'bed': '1 King Bed',
+             'size_sqm': 61.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'One Bedroom Garden Suite is a suite suite in the luxury red sea resort '
+                            'portfolio. The 61 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a pool view. '
+                            'The room includes a separate living area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'غرفة نوم واحدة حديقة جناح: 61 متر مربع، سرير واحد كينج (سرير دبل كبير)، '
+                               'إطلالة على المسبح. تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. فيها ركنة جلوس '
+                               'منفصلة. بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Family Pool View Suite',
+             'name_ar': 'عائلية إطلالة على المسبح جناح',
+             'view': 'Pool View',
+             'bed': '1 King Bed',
+             'size_sqm': 54.0,
+             'max_adults': 3,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Family Pool View Suite is a family suite in the luxury red sea resort '
+                            'portfolio. The 54 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 3 adults and 1 children (4 guests total), with a pool view. '
+                            'The room includes a separate living area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'عائلية إطلالة على المسبح جناح: 54 متر مربع، سرير واحد كينج (سرير دبل كبير)، '
+                               'إطلالة على المسبح. تتسع لحد 3 بالغين و1 أطفال. فيها بلكونة. فيها ركنة جلوس '
+                               'منفصلة. بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Accessible Deluxe Room',
+             'name_ar': 'لذوي الاحتياجات ديلوكس غرفة',
+             'view': 'Sea View',
+             'bed': '1 King Bed',
+             'size_sqm': 45.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Accessible Deluxe Room is a deluxe room in the luxury red sea resort portfolio. '
+                            'The 45 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It accommodates '
+                            'up to 2 adults and 1 children (3 guests total), with a sea view. The room '
+                            'includes an open sleeping and sitting area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'لذوي الاحتياجات ديلوكس غرفة: 45 متر مربع، سرير واحد كينج (سرير دبل كبير)، '
+                               'إطلالة بحرية (ع البحر). تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات '
+                               'تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Two Bedroom Family Suite',
+             'name_ar': 'غرفتين نوم عائلية جناح',
+             'view': 'Garden View',
+             'bed': '1 King Bed in Main Bedroom and Twin Beds in Second Bedroom',
+             'size_sqm': 72.0,
+             'max_adults': 5,
+             'max_children': 2,
+             'balcony': True,
+             'description': 'Two Bedroom Family Suite is a family suite in the luxury red sea resort '
+                            'portfolio. The 72 m² layout has 2 bedrooms and 2 bathrooms, with 1 king bed in '
+                            'main bedroom and twin beds in second bedroom. It accommodates up to 5 adults '
+                            'and 2 children (7 guests total), with a garden view. The room includes a '
+                            'separate living area and a dining area with a kitchenette. Pool access, where '
+                            'offered, is through the linked facility or room feature. Layout, views, and '
+                            'amenities should be confirmed directly with the hotel.',
+             'description_ar': 'غرفتين نوم عائلية جناح: 72 متر مربع، سرير كينج في غرفة النوم الرئيسية '
+                               'وسريرين في الغرف الإضافية، إطلالة على الحديقة. تتسع لحد 5 بالغين و2 أطفال. '
+                               'فيها بلكونة. فيها ركنة جلوس منفصلة. بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Superior Room Sea View Twin Beds',
+             'name_ar': 'سوبيريور غرفة سريرين منفصلين إطلالة على البحر',
+             'view': 'Sea View',
+             'bed': '2 Twin Beds',
+             'size_sqm': 38.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Superior Room Sea View Twin Beds is a superior room in the luxury beachfront '
+                            'resort portfolio. The 38 m² layout has 1 bedroom and 1 bathroom, with 2 twin '
+                            'beds. It accommodates up to 2 adults and 1 children (3 guests total), with a '
+                            'sea view. Layout, views, and amenities should be confirmed directly with the '
+                            'hotel.',
+             'description_ar': 'سوبيريور غرفة سريرين منفصلين: 38 متر مربع، سريرين منفصلين، إطلالة على البحر. '
+                               'تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Deluxe Room Pool View Twin Beds',
+             'name_ar': 'ديلوكس غرفة سريرين منفصلين إطلالة على المسبح',
+             'view': 'Pool View',
+             'bed': '2 Twin Beds',
+             'size_sqm': 40.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Deluxe Room Pool View Twin Beds is a deluxe room in the luxury beachfront '
+                            'resort portfolio. The 40 m² layout has 1 bedroom and 1 bathroom, with 2 twin '
+                            'beds. It accommodates up to 2 adults and 1 children (3 guests total), with a '
+                            'pool view. Layout, views, and amenities should be confirmed directly with the '
+                            'hotel.',
+             'description_ar': 'ديلوكس غرفة سريرين منفصلين: 40 متر مربع، سريرين منفصلين، إطلالة على المسبح. '
+                               'تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Standard Room Garden View Twin Beds',
+             'name_ar': 'ستاندرد غرفة سريرين منفصلين إطلالة على الحديقة',
+             'view': 'Garden View',
+             'bed': '2 Twin Beds',
+             'size_sqm': 35.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Standard Room Garden View Twin Beds is a standard room in the luxury beachfront '
+                            'resort portfolio. The 35 m² layout has 1 bedroom and 1 bathroom, with 2 twin '
+                            'beds. It accommodates up to 2 adults and 1 children (3 guests total), with a '
+                            'garden view. Layout, views, and amenities should be confirmed directly with the '
+                            'hotel.',
+             'description_ar': 'ستاندرد غرفة سريرين منفصلين: 35 متر مربع، سريرين منفصلين، إطلالة على '
+                               'الحديقة. تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Family Room Sea View Twin Beds',
+             'name_ar': 'غرفة عائلية سريرين منفصلين إطلالة على البحر',
+             'view': 'Sea View',
+             'bed': '2 Twin Beds',
+             'size_sqm': 46.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Family Room Sea View Twin Beds is a family room in the luxury beachfront resort '
+                            'portfolio. The 46 m² layout has 1 bedroom and 1 bathroom, with 2 twin beds. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a sea view. '
+                            'Layout, views, and amenities should be confirmed directly with the hotel.',
+             'description_ar': 'غرفة عائلية سريرين منفصلين: 46 متر مربع، سريرين منفصلين، إطلالة على البحر. '
+                               'تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 30}],
+  'faqs': [('en',
+            'rooms',
+            'Which room types can I compare?',
+            'I can compare the room categories, occupancy, layout, outlook, and registered amenities shown '
+            'for this property.'),
+           ('en',
+            'family',
+            'Which rooms suit a family?',
+            'Room suitability depends on the registered adult and child capacity. Share your party size and '
+            'I can narrow the options.'),
+           ('en',
+            'rates',
+            'What is included in the rate?',
+            'Inclusions depend on the selected rate plan. The plan lists its meal basis, included services, '
+            'and conditions.'),
+           ('en',
+            'availability',
+            'Can you check availability?',
+            'Yes. Please share your check-in and check-out dates, number of adults, children, and rooms '
+            'required.'),
+           ('en',
+            'policies',
+            'What time is check-in?',
+            'The listed check-in time is indicative; please confirm current arrangements with the hotel.'),
+           ('en',
+            'facilities',
+            'What facilities are available?',
+            'Facilities vary by property. I can share the facilities linked to the hotel you select.'),
+           ('en',
+            'dining',
+            'Do I need to reserve a restaurant?',
+            'Reservation conditions vary by venue and are shown with each restaurant where specified.'),
+           ('en',
+            'offers',
+            'Can an offer be combined with another offer?',
+            'Combination rules are shown on each offer when the hotel has supplied them.'),
+           ('en',
+            'contact',
+            'Can you give me the official hotel contact?',
+            'Official contact details are not yet confirmed. Please use a contact channel published by the '
+            'hotel.'),
+           ('en',
+            'transport',
+            'Can you arrange airport transportation?',
+            'Transport options depend on the selected property. Service information is indicative and should '
+            'be confirmed with the hotel.'),
+           ('ar',
+            'rooms',
+            'ما أنواع الغرف التي يمكنني مقارنتها؟',
+            'يمكنني مقارنة فئات الغرف والسعة والتصميم والإطلالة والميزات المسجلة لهذا الفندق.'),
+           ('ar',
+            'family',
+            'ما الغرف المناسبة للعائلات؟',
+            'تعتمد ملاءمة الغرفة على السعة المسجلة للبالغين والأطفال. اذكر عدد أفراد مجموعتك لأساعدك في '
+            'تحديد الخيارات.'),
+           ('ar',
+            'rates',
+            'ما الذي يشمله السعر؟',
+            'تختلف المزايا حسب خطة السعر. توضح الخطة نوع الوجبات والخدمات المشمولة والشروط.'),
+           ('ar',
+            'availability',
+            'هل يمكنكم التحقق من التوافر؟',
+            'نعم. أرسل تاريخي الوصول والمغادرة وعدد البالغين والأطفال والغرف المطلوبة.'),
+           ('ar',
+            'policies',
+            'ما موعد تسجيل الوصول؟',
+            'موعد تسجيل الوصول المدرج إرشادي؛ يُرجى تأكيد الترتيبات الحالية مع الفندق.'),
+           ('ar',
+            'facilities',
+            'ما المرافق المتاحة؟',
+            'تختلف المرافق حسب الفندق. يمكنني عرض المرافق المرتبطة بالفرع الذي تختاره.'),
+           ('ar',
+            'dining',
+            'هل أحتاج إلى حجز المطعم؟',
+            'تختلف شروط الحجز حسب المطعم، وتظهر عند توفرها في معلومات كل مطعم.'),
+           ('ar',
+            'offers',
+            'هل يمكن الجمع بين عرضين؟',
+            'تُعرض قواعد الجمع ضمن كل عرض عندما تكون مسجلة لدى الفندق.'),
+           ('ar',
+            'contact',
+            'هل يمكنكم تزويدي بجهة الاتصال الرسمية؟',
+            'بيانات الاتصال الرسمية غير مؤكدة بعد. يُرجى استخدام وسيلة اتصال منشورة من الفندق.'),
+           ('ar',
+            'transport',
+            'هل يمكن ترتيب النقل من المطار؟',
+            'تختلف خيارات النقل حسب الفندق. معلومات الخدمة إرشادية ويجب تأكيدها مع الفندق.'),
+           ('en',
+            'cleanliness',
+            'How clean is the hotel?',
+            'Rixos Sharm El Sheikh is rated 9.4 out of 10 for cleanliness (sample guest rating, not an '
+            'official score). Rooms are cleaned every day and linens and towels are changed on request or '
+            'every 3 days. Bathrooms and high-touch surfaces are disinfected at each service. Pools and the '
+            'beach area are cleaned and checked every day, and restaurants follow food-safety rules with '
+            'daily checks.'),
+           ('en',
+            'cleanliness',
+            'How often are the rooms cleaned?',
+            'Rooms are cleaned every day. Fresh towels and linen are provided on request, and linen is '
+            'changed every 3 days.'),
+           ('en',
+            'services',
+            'What services and facilities are available?',
+            'Rixos Sharm El Sheikh offers: Airport Transfers, Babysitting Service, Business Centre, '
+            "Children's Pool, Concierge Desk, Daily Housekeeping, Diving and Snorkelling Centre, Doctor on "
+            'Call, Evening Entertainment, Fitness Centre, Free Wi-Fi, Gift Shop, Guest Parking, In-Room '
+            "Dining, Kids' Club, Laundry Service, Private Beach, Restaurants and Bars, Spa and Wellness "
+            'Centre, Sports Courts, Swimming Pools, Water Sports Centre.'),
+           ('en',
+            'views',
+            'Which room views are available?',
+            'Rixos Sharm El Sheikh has rooms with these views: Garden View, Pool View, Sea View. Ask me '
+            'about a specific view and I will list the rooms.'),
+           ('en',
+            'views',
+            'Do you have sea view rooms?',
+            'Yes. Sea view rooms: Deluxe Room Sea View, Junior Suite Sea View, Accessible Deluxe Room.'),
+           ('en',
+            'views',
+            'Do you have garden view rooms?',
+            'Yes. Garden view rooms: Standard Room Garden View, Two Bedroom Family Suite.'),
+           ('en',
+            'views',
+            'Do you have pool view rooms?',
+            'Yes. Pool view rooms: Premium Room Pool View, One Bedroom Garden Suite, Family Pool View '
+            'Suite.'),
+           ('en',
+            'location',
+            'Where is the hotel?',
+            'Rixos Sharm El Sheikh is in Sharm El Sheikh (Nabq Bay, Sharm El Sheikh).'),
+           ('en',
+            'best_for',
+            'Who is this hotel best for?',
+            'Rixos Sharm El Sheikh suits couples and guests who like wellness and evening entertainment.'),
+           ('en', 'wifi', 'Is Wi-Fi free?', 'Yes. Free Wi-Fi is available in rooms and public areas.'),
+           ('en',
+            'beach',
+            'Is there a beach?',
+            'Yes. Rixos Sharm El Sheikh has a beach area with loungers; some services like water sports cost '
+            'extra.'),
+           ('en', 'pool', 'Does the hotel have a swimming pool?', "Yes. There is also a children's pool."),
+           ('en',
+            'kids',
+            'Is the hotel good for children?',
+            "Yes. There is a kids club and a children's pool."),
+           ('en', 'spa', 'Is there a spa or gym?', 'Yes. Spa and wellness centre. Fitness centre.'),
+           ('en',
+            'dining',
+            'What restaurants are there?',
+            'Restaurants: The Reef Table (International), Lalezar Kitchen (Turkish and Mediterranean), Coral '
+            'Grill (Seafood and grill), Sunset Lounge (Drinks and light bites).'),
+           ('en',
+            'transport',
+            'Do you offer airport transfer?',
+            'Yes, airport transfer can be arranged for an extra charge.'),
+           ('en', 'parking', 'Is there parking?', 'Yes, guest parking is available.'),
+           ('en', 'medical', 'Is there a doctor?', 'A doctor is on call 24 hours.'),
+           ('en',
+            'sample',
+            'Is this official Rixos information?',
+            'No. This is sample data made for a demo project, not official Rixos information.'),
+           ('ar',
+            'cleanliness',
+            'النظافة عندكم عاملة إزاي؟',
+            'تقييم النظافة في Rixos Sharm El Sheikh حوالي 9.4 من 10 (تقييم تجريبي مش رسمي). الغرف بتتنضف كل '
+            'يوم، والفوط والمفروشات بتتغير حسب الطلب أو كل 3 أيام، والحمامات والأسطح بتتعقم، والمسابح '
+            'والشاطئ بيتنضفوا ويتراجعوا كل يوم.'),
+           ('ar',
+            'cleanliness',
+            'الغرف بتتنضف كام مرة؟',
+            'الغرف بتتنضف كل يوم، ولو عايز فوط جديدة في أي وقت اطلبها من الاستقبال.'),
+           ('ar',
+            'services',
+            'ايه الخدمات والمرافق المتاحة؟',
+            'في Rixos Sharm El Sheikh متاح: بيزنس سنتر، ترفيه ليلي، توصيل من وإلى المطار، جيم، خدمة غرف، '
+            'دكتور تحت الطلب، رعاية أطفال، ركن سيارات، رياضات مائية، سبا، شاطئ خاص، غطس وسنوركلينج، كونسيرج، '
+            'محل هدايا، مسابح، مسبح أطفال، مطاعم وبارات، مغسلة، ملاعب، نادي أطفال، نظافة يومية للغرف، واي '
+            'فاي مجاني.'),
+           ('ar',
+            'views',
+            'ايه الاطلالات المتاحة للغرف؟',
+            'في Rixos Sharm El Sheikh فيه غرف بإطلالات: إطلالة بحرية (ع البحر)، إطلالة على الحديقة، إطلالة '
+            'على المسبح. اسألني عن إطلالة معينة وأقولك الغرف.'),
+           ('ar',
+            'views',
+            'فيه غرف ع البحر؟',
+            'ايوه، غرف إطلالة بحرية: ديلوكس غرفة إطلالة بحرية، جناح جونيور إطلالة بحرية، لذوي الاحتياجات '
+            'ديلوكس غرفة.'),
+           ('ar',
+            'views',
+            'فيه غرف اطلالة حديقة؟',
+            'ايوه، غرف إطلالة حديقة: ستاندرد غرفة إطلالة على الحديقة، غرفتين نوم عائلية جناح.'),
+           ('ar',
+            'views',
+            'فيه غرف اطلالة مسبح؟',
+            'ايوه، غرف إطلالة مسبح: بريميوم غرفة إطلالة على المسبح، غرفة نوم واحدة حديقة جناح، عائلية إطلالة '
+            'على المسبح جناح.'),
+           ('ar', 'location', 'الفندق فين؟', 'Rixos Sharm El Sheikh في شرم الشيخ (خليج نبق، شرم الشيخ).'),
+           ('ar',
+            'best_for',
+            'الفندق ده مناسب لمين؟',
+            'Rixos Sharm El Sheikh مناسب لـ الأزواج ومحبي السبا والترفيه بالليل.'),
+           ('ar', 'wifi', 'الواي فاي مجاني؟', 'ايوه، الواي فاي مجاني في الغرف والأماكن العامة.'),
+           ('ar',
+            'beach',
+            'فيه شاطئ؟',
+            'ايوه، فيه شاطئ بشماسي وكراسي، وبعض الأنشطة زي الرياضات المائية بمصاريف إضافية.'),
+           ('ar', 'pool', 'فيه مسبح؟', 'ايوه، فيه مسابح ومسبح للأطفال.'),
+           ('ar', 'kids', 'الفندق مناسب للأطفال؟', 'ايوه، فيه نادي أطفال ومسبح للأطفال.'),
+           ('ar', 'spa', 'فيه سبا أو جيم؟', 'ايوه، سبا ومركز صحي. وجيم.'),
+           ('ar',
+            'dining',
+            'ايه المطاعم الموجودة؟',
+            'المطاعم: The Reef Table، Lalezar Kitchen، Coral Grill، Sunset Lounge.'),
+           ('ar', 'transport', 'فيه توصيل من المطار؟', 'ايوه، ممكن ترتيب توصيل من المطار بمصاريف إضافية.'),
+           ('ar', 'parking', 'فيه جراج؟', 'ايوه، فيه ركن سيارات للنزلاء.'),
+           ('ar', 'medical', 'فيه دكتور؟', 'ايوه، دكتور تحت الطلب 24 ساعة.'),
+           ('ar',
+            'sample',
+            'دي معلومات رسمية من ريكسوس؟',
+            'لا، دي بيانات تجريبية معمولة لمشروع تجريبي، مش معلومات رسمية من ريكسوس.')]},
+ {'name': 'Club Privé by Rixos Sharm El Sheikh',
+  'data_status': 'SAMPLE',
+  'cleanliness_score': 9.8,
+  'profile': {'description': 'A private villa retreat concept within Sharm El Sheikh, with multi-bedroom '
+                             'layouts, personal outdoor space, dedicated host-style service, and access to '
+                             'selected resort facilities.',
+              'category': 'Luxury private villa retreat',
+              'star_rating': 5,
+              'highlights': ['Private villa layouts',
+                             'Multi-bedroom accommodation',
+                             'Outdoor living',
+                             'Dedicated host service',
+                             'Cleanliness rating 9.8/10 (sample)',
+                             'Views: Garden View, Pool View, Sea View'],
+              'check_in': '15:00',
+              'check_out': '12:00',
+              'reception_hours': '24-hour resort reception',
+              'accessibility': 'Villa access and step-free layouts vary; confirm the specific villa '
+                               'configuration.',
+              'services_text': 'Services at Club Privé by Rixos Sharm El Sheikh: Airport Transfers, Business '
+                               'Centre, Concierge Desk, Daily Housekeeping, Diving and Snorkelling Centre, '
+                               'Doctor on Call, Evening Entertainment, Fitness Centre, Free Wi-Fi, Gift '
+                               'Shop, Guest Parking, In-Room Dining, Laundry Service, Library Lounge, '
+                               'Private Beach, Restaurants and Bars, Spa and Wellness Centre, Swimming '
+                               'Pools. Cleanliness rating (sample): 9.8/10. 24-hour reception. Location: '
+                               'Sharm El Sheikh, private villa area. Best for privacy seekers, large '
+                               'families, and special occasions. Room views available: Garden View, Pool '
+                               'View, Sea View.',
+              'website': None},
+  'services': [{'code': 'PRIVATE_BEACH',
+                'description': 'Indicative private beach service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '08:00-20:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SWIMMING_POOL',
+                'description': 'Indicative swimming pools service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '08:00-20:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'RESTAURANT',
+                'description': 'Indicative restaurants and bars service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SPA',
+                'description': 'Indicative spa and wellness centre service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': True,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'GYM',
+                'description': 'Indicative fitness centre service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'PARKING',
+                'description': 'Indicative guest parking service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'ROOM_SERVICE',
+                'description': 'Indicative in-room dining service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'CONCIERGE',
+                'description': 'Indicative concierge desk service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'LAUNDRY',
+                'description': 'Indicative laundry service service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'AIRPORT_TRANSFER',
+                'description': 'Indicative airport transfers service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'ENTERTAINMENT',
+                'description': 'Indicative evening entertainment service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'LIBRARY_LOUNGE',
+                'description': 'Indicative library lounge service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'WIFI_HOTEL',
+                'description': 'Free Wi-Fi in rooms and public areas.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '24 hours'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'HOUSEKEEPING',
+                'description': 'Daily room cleaning, fresh towels, and evening turndown on request.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'MEDICAL',
+                'description': 'Doctor on call and first-aid support, 24 hours.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '24 hours'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SHOP',
+                'description': 'Souvenirs, beachwear, and daily essentials.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'BUSINESS_CENTER',
+                'description': 'Printing, copying, and work space for guests.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'DIVING_CENTER',
+                'description': 'Red Sea diving and snorkelling trips with instructors; extra charge.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': True,
+                'extra_charge': True,
+                'available': True}],
+  'restaurants': [{'name': 'Villa Dining Room',
+                   'type': 'In-Villa Dining',
+                   'cuisine': 'International and Egyptian',
+                   'description': 'Villa Dining Room is a in-villa dining venue at Club Privé by Rixos Sharm '
+                                  'El Sheikh, serving international and egyptian in a relaxed resort '
+                                  'setting. Menu, service times, and inclusion in meal plans should be '
+                                  'confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['DINNER'],
+                   'reservation_required': True,
+                   'extra_charge': True,
+                   'dress_code': 'Resort-smart attire'},
+                  {'name': 'The Courtyard',
+                   'type': 'À La Carte',
+                   'cuisine': 'Mediterranean',
+                   'description': 'The Courtyard is a à la carte venue at Club Privé by Rixos Sharm El '
+                                  'Sheikh, serving mediterranean in a relaxed resort setting. Menu, service '
+                                  'times, and inclusion in meal plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['DINNER'],
+                   'reservation_required': True,
+                   'extra_charge': True,
+                   'dress_code': 'Resort-smart attire'},
+                  {'name': 'Palm Pavilion',
+                   'type': 'Lounge',
+                   'cuisine': 'Tea, coffee, and refreshments',
+                   'description': 'Palm Pavilion is a lounge venue at Club Privé by Rixos Sharm El Sheikh, '
+                                  'serving tea, coffee, and refreshments in a relaxed resort setting. Menu, '
+                                  'service times, and inclusion in meal plans should be confirmed with the '
+                                  'hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['DINNER'],
+                   'reservation_required': False,
+                   'extra_charge': True,
+                   'dress_code': 'Resort-smart attire'},
+                  {'name': 'Private Beach Grill',
+                   'type': 'Beach Grill',
+                   'cuisine': 'Seafood and grill',
+                   'description': 'Private Beach Grill is a beach grill venue at Club Privé by Rixos Sharm '
+                                  'El Sheikh, serving seafood and grill in a relaxed resort setting. Menu, '
+                                  'service times, and inclusion in meal plans should be confirmed with the '
+                                  'hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['DINNER'],
+                   'reservation_required': False,
+                   'extra_charge': True,
+                   'dress_code': 'Resort-smart attire'}],
+  'policies': [{'type': 'CHECK_IN',
+                'title': 'Arrival and departure',
+                'description': 'Check-in begins at 15:00 and check-out is by 12:00. Early arrival and late '
+                               'departure are subject to availability and may carry a charge.',
+                'conditions': {'check_in': '15:00', 'check_out': '12:00'}},
+               {'type': 'CANCELLATION',
+                'title': 'Cancellation',
+                'description': 'Flexible-rate bookings may be cancelled without charge until seven days '
+                               'before arrival. Later cancellation may incur a one-night charge; the booked '
+                               'rate terms take precedence.',
+                'conditions': {'late_fee': 'one night',
+                               'rate_plan_overrides': True,
+                               'free_cancellation_until_days': 7}},
+               {'type': 'MODIFICATION',
+                'title': 'Reservation changes',
+                'description': 'Reservation changes are subject to availability and the conditions of the '
+                               'selected rate. A change may alter the nightly price.',
+                'conditions': {'subject_to_availability': True}},
+               {'type': 'CHILDREN',
+                'title': 'Children and occupancy',
+                'description': 'Children are welcome. Maximum occupancy and child capacity vary by room '
+                               'type; each room category has its own listed capacity.',
+                'conditions': {'capacity_source': 'room_type'}},
+               {'type': 'EXTRA_BED',
+                'title': 'Extra beds and baby cots',
+                'description': 'Extra-bed and cot requests must be made in advance and are subject to room '
+                               'layout, availability, and any applicable charge.',
+                'conditions': {'pre_request': True}},
+               {'type': 'PETS',
+                'title': 'Pets',
+                'description': 'Pets are not accommodated, except where applicable law requires otherwise. '
+                               'Confirm service-animal arrangements directly with the hotel.',
+                'conditions': {'pets_allowed': False, 'service_animal_confirmation': True}},
+               {'type': 'SMOKING',
+                'title': 'Smoking',
+                'description': 'Guest rooms are non-smoking. Smoking is permitted only in designated outdoor '
+                               'areas where provided.',
+                'conditions': {'guest_rooms_smoking': False}},
+               {'type': 'DEPOSIT',
+                'title': 'Deposit and payment',
+                'description': 'A payment card may be requested to guarantee the stay, and a '
+                               'pre-authorisation may be taken at arrival. Actual requirements depend on the '
+                               'selected rate.',
+                'conditions': {'pre_authorisation': True, 'rate_plan_overrides': True}},
+               {'type': 'IDENTIFICATION',
+                'title': 'Guest identification',
+                'description': 'Each adult guest should present valid identification at check-in. '
+                               'Requirements for international guests may differ.',
+                'conditions': {'adult_identification': True}},
+               {'type': 'POOL',
+                'title': 'Pool and beach safety',
+                'description': 'Children must be supervised by a responsible adult in pool and beach areas. '
+                               'Facility hours and seasonal access are subject to posted notices.',
+                'conditions': {'children_supervision': True}},
+               {'type': 'DRESS_CODE',
+                'title': 'Restaurant dress',
+                'description': 'Resort-smart attire is requested in evening à la carte venues; swimwear is '
+                               'not suitable in indoor dining rooms.',
+                'conditions': {'evening_venues': 'resort-smart'}},
+               {'type': 'ACCESSIBILITY',
+                'title': 'Accessibility requests',
+                'description': 'Accessibility needs should be shared before arrival so the hotel can confirm '
+                               'the most suitable route, room, and assistance.',
+                'conditions': {'advance_notice_recommended': True}},
+               {'type': 'CLEANLINESS',
+                'title': 'Cleanliness and housekeeping',
+                'description': 'Club Privé by Rixos Sharm El Sheikh is rated 9.8 out of 10 for cleanliness '
+                               '(sample guest rating, not an official score). Rooms are cleaned every day '
+                               'and linens and towels are changed on request or every 3 days. Bathrooms and '
+                               'high-touch surfaces are disinfected at each service. Pools and the beach '
+                               'area are cleaned and checked every day, and restaurants follow food-safety '
+                               'rules with daily checks.',
+                'conditions': {'scale': 10, 'sample': True, 'cleanliness_score': 9.8}},
+               {'type': 'HYGIENE',
+                'title': 'Hygiene and safety',
+                'description': 'Hand sanitiser is available in public areas. Water and ice are treated. Pool '
+                               'water is tested several times a day. Staff follow daily hygiene checklists. '
+                               '(Sample data.)',
+                'conditions': {'pool_water_checks_per_day': 3}}],
+  'rooms': [{'name': 'Signature Private Pool Villa',
+             'name_ar': 'سيجنتشر Private مسبح فيلا',
+             'view': 'Pool View',
+             'bed': '1 King Bed',
+             'size_sqm': 117.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': False,
+             'description': 'Signature Private Pool Villa is a villa villa in the luxury private villa '
+                            'retreat portfolio. The 117 m² layout has 1 bedroom and 1 bathroom, with 1 king '
+                            'bed. It accommodates up to 2 adults and 1 children (3 guests total), with a '
+                            'pool view. The room includes a separate living area and a dining area with a '
+                            'kitchenette. A private pool is assigned to this villa. Layout, views, and '
+                            'amenities should be confirmed directly with the hotel.',
+             'description_ar': 'سيجنتشر Private مسبح فيلا: 117 متر مربع، سرير واحد كينج (سرير دبل كبير)، '
+                               'إطلالة على المسبح. تتسع لحد 2 بالغين و1 أطفال. فيها تراس. فيها مسبح خاص. '
+                               'فيها ركنة جلوس منفصلة. بيانات تجريبية للمشروع.',
+             'units': 6},
+            {'name': 'One Bedroom Pool Villa',
+             'name_ar': 'غرفة نوم واحدة مسبح فيلا',
+             'view': 'Pool View',
+             'bed': '1 King Bed',
+             'size_sqm': 113.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': False,
+             'description': 'One Bedroom Pool Villa is a villa villa in the luxury private villa retreat '
+                            'portfolio. The 113 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a pool view. '
+                            'The room includes a separate living area and a dining area with a kitchenette. '
+                            'A private pool is assigned to this villa. Layout, views, and amenities should '
+                            'be confirmed directly with the hotel.',
+             'description_ar': 'غرفة نوم واحدة مسبح فيلا: 113 متر مربع، سرير واحد كينج (سرير دبل كبير)، '
+                               'إطلالة على المسبح. تتسع لحد 2 بالغين و1 أطفال. فيها تراس. فيها مسبح خاص. '
+                               'فيها ركنة جلوس منفصلة. بيانات تجريبية للمشروع.',
+             'units': 6},
+            {'name': 'Two Bedroom Pool Villa',
+             'name_ar': 'غرفتين نوم مسبح فيلا',
+             'view': 'Pool View',
+             'bed': '1 King Bed and Twin Beds in Additional Bedrooms',
+             'size_sqm': 126.0,
+             'max_adults': 4,
+             'max_children': 2,
+             'balcony': False,
+             'description': 'Two Bedroom Pool Villa is a villa villa in the luxury private villa retreat '
+                            'portfolio. The 126 m² layout has 2 bedrooms and 2 bathrooms, with 1 king bed '
+                            'and twin beds in additional bedrooms. It accommodates up to 4 adults and 2 '
+                            'children (6 guests total), with a pool view. The room includes a separate '
+                            'living area and a dining area with a kitchenette. A private pool is assigned to '
+                            'this villa. Layout, views, and amenities should be confirmed directly with the '
+                            'hotel.',
+             'description_ar': 'غرفتين نوم مسبح فيلا: 126 متر مربع، سرير كينج في غرفة النوم الرئيسية وسريرين '
+                               'في الغرف الإضافية، إطلالة على المسبح. تتسع لحد 4 بالغين و2 أطفال. فيها تراس. '
+                               'فيها مسبح خاص. فيها ركنة جلوس منفصلة. بيانات تجريبية للمشروع.',
+             'units': 6},
+            {'name': 'Three Bedroom Garden Villa',
+             'name_ar': 'ثلاث غرف نوم حديقة فيلا',
+             'view': 'Sea View',
+             'bed': '1 King Bed and Twin Beds in Additional Bedrooms',
+             'size_sqm': 146.0,
+             'max_adults': 6,
+             'max_children': 3,
+             'balcony': False,
+             'description': 'Three Bedroom Garden Villa is a villa villa in the luxury private villa retreat '
+                            'portfolio. The 146 m² layout has 3 bedrooms and 3 bathrooms, with 1 king bed '
+                            'and twin beds in additional bedrooms. It accommodates up to 6 adults and 3 '
+                            'children (9 guests total), with a sea view. The room includes a separate living '
+                            'area and a dining area with a kitchenette. A private pool is assigned to this '
+                            'villa. Layout, views, and amenities should be confirmed directly with the '
+                            'hotel.',
+             'description_ar': 'ثلاث غرف نوم حديقة فيلا: 146 متر مربع، سرير كينج في غرفة النوم الرئيسية '
+                               'وسريرين في الغرف الإضافية، إطلالة بحرية (ع البحر). تتسع لحد 6 بالغين و3 '
+                               'أطفال. فيها تراس. فيها مسبح خاص. فيها ركنة جلوس منفصلة. بيانات تجريبية '
+                               'للمشروع.',
+             'units': 6},
+            {'name': 'Four Bedroom Signature Villa',
+             'name_ar': 'أربع غرف نوم سيجنتشر فيلا',
+             'view': 'Pool View',
+             'bed': '1 King Bed and Twin Beds in Additional Bedrooms',
+             'size_sqm': 159.0,
+             'max_adults': 8,
+             'max_children': 4,
+             'balcony': False,
+             'description': 'Four Bedroom Signature Villa is a villa villa in the luxury private villa '
+                            'retreat portfolio. The 159 m² layout has 4 bedrooms and 4 bathrooms, with 1 '
+                            'king bed and twin beds in additional bedrooms. It accommodates up to 8 adults '
+                            'and 4 children (12 guests total), with a pool view. The room includes a '
+                            'separate living area and a dining area with a kitchenette. A private pool is '
+                            'assigned to this villa. Layout, views, and amenities should be confirmed '
+                            'directly with the hotel.',
+             'description_ar': 'أربع غرف نوم سيجنتشر فيلا: 159 متر مربع، سرير كينج في غرفة النوم الرئيسية '
+                               'وسريرين في الغرف الإضافية، إطلالة على المسبح. تتسع لحد 8 بالغين و4 أطفال. '
+                               'فيها تراس. فيها مسبح خاص. فيها ركنة جلوس منفصلة. بيانات تجريبية للمشروع.',
+             'units': 6},
+            {'name': 'Family Pool Villa',
+             'name_ar': 'عائلية مسبح فيلا',
+             'view': 'Pool View',
+             'bed': '1 King Bed',
+             'size_sqm': 81.0,
+             'max_adults': 3,
+             'max_children': 1,
+             'balcony': False,
+             'description': 'Family Pool Villa is a family villa in the luxury private villa retreat '
+                            'portfolio. The 81 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 3 adults and 1 children (4 guests total), with a pool view. '
+                            'The room includes a separate living area and a dining area with a kitchenette. '
+                            'A private pool is assigned to this villa. Layout, views, and amenities should '
+                            'be confirmed directly with the hotel.',
+             'description_ar': 'عائلية مسبح فيلا: 81 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة على '
+                               'المسبح. تتسع لحد 3 بالغين و1 أطفال. فيها تراس. فيها مسبح خاص. فيها ركنة جلوس '
+                               'منفصلة. بيانات تجريبية للمشروع.',
+             'units': 6},
+            {'name': 'Garden Residence Villa',
+             'name_ar': 'حديقة ريزيدنس فيلا',
+             'view': 'Garden View',
+             'bed': '1 King Bed',
+             'size_sqm': 119.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': False,
+             'description': 'Garden Residence Villa is a villa villa in the luxury private villa retreat '
+                            'portfolio. The 119 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a garden '
+                            'view. The room includes a separate living area and a dining area with a '
+                            'kitchenette. A private pool is assigned to this villa. Layout, views, and '
+                            'amenities should be confirmed directly with the hotel.',
+             'description_ar': 'حديقة ريزيدنس فيلا: 119 متر مربع، سرير واحد كينج (سرير دبل كبير)، إطلالة على '
+                               'الحديقة. تتسع لحد 2 بالغين و1 أطفال. فيها تراس. فيها مسبح خاص. فيها ركنة '
+                               'جلوس منفصلة. بيانات تجريبية للمشروع.',
+             'units': 6},
+            {'name': 'Accessible One Bedroom Villa',
+             'name_ar': 'لذوي الاحتياجات غرفة نوم واحدة فيلا',
+             'view': 'Sea View',
+             'bed': '1 King Bed',
+             'size_sqm': 119.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': False,
+             'description': 'Accessible One Bedroom Villa is a villa villa in the luxury private villa '
+                            'retreat portfolio. The 119 m² layout has 1 bedroom and 1 bathroom, with 1 king '
+                            'bed. It accommodates up to 2 adults and 1 children (3 guests total), with a sea '
+                            'view. The room includes a separate living area and a dining area with a '
+                            'kitchenette. A private pool is assigned to this villa. Layout, views, and '
+                            'amenities should be confirmed directly with the hotel.',
+             'description_ar': 'لذوي الاحتياجات غرفة نوم واحدة فيلا: 119 متر مربع، سرير واحد كينج (سرير دبل '
+                               'كبير)، إطلالة بحرية (ع البحر). تتسع لحد 2 بالغين و1 أطفال. فيها تراس. فيها '
+                               'مسبح خاص. فيها ركنة جلوس منفصلة. بيانات تجريبية للمشروع.',
+             'units': 6}],
+  'faqs': [('en',
+            'rooms',
+            'Which room types can I compare?',
+            'I can compare the room categories, occupancy, layout, outlook, and registered amenities shown '
+            'for this property.'),
+           ('en',
+            'family',
+            'Which rooms suit a family?',
+            'Room suitability depends on the registered adult and child capacity. Share your party size and '
+            'I can narrow the options.'),
+           ('en',
+            'rates',
+            'What is included in the rate?',
+            'Inclusions depend on the selected rate plan. The plan lists its meal basis, included services, '
+            'and conditions.'),
+           ('en',
+            'availability',
+            'Can you check availability?',
+            'Yes. Please share your check-in and check-out dates, number of adults, children, and rooms '
+            'required.'),
+           ('en',
+            'policies',
+            'What time is check-in?',
+            'The listed check-in time is indicative; please confirm current arrangements with the hotel.'),
+           ('en',
+            'facilities',
+            'What facilities are available?',
+            'Facilities vary by property. I can share the facilities linked to the hotel you select.'),
+           ('en',
+            'dining',
+            'Do I need to reserve a restaurant?',
+            'Reservation conditions vary by venue and are shown with each restaurant where specified.'),
+           ('en',
+            'offers',
+            'Can an offer be combined with another offer?',
+            'Combination rules are shown on each offer when the hotel has supplied them.'),
+           ('en',
+            'contact',
+            'Can you give me the official hotel contact?',
+            'Official contact details are not yet confirmed. Please use a contact channel published by the '
+            'hotel.'),
+           ('en',
+            'transport',
+            'Can you arrange airport transportation?',
+            'Transport options depend on the selected property. Service information is indicative and should '
+            'be confirmed with the hotel.'),
+           ('ar',
+            'rooms',
+            'ما أنواع الغرف التي يمكنني مقارنتها؟',
+            'يمكنني مقارنة فئات الغرف والسعة والتصميم والإطلالة والميزات المسجلة لهذا الفندق.'),
+           ('ar',
+            'family',
+            'ما الغرف المناسبة للعائلات؟',
+            'تعتمد ملاءمة الغرفة على السعة المسجلة للبالغين والأطفال. اذكر عدد أفراد مجموعتك لأساعدك في '
+            'تحديد الخيارات.'),
+           ('ar',
+            'rates',
+            'ما الذي يشمله السعر؟',
+            'تختلف المزايا حسب خطة السعر. توضح الخطة نوع الوجبات والخدمات المشمولة والشروط.'),
+           ('ar',
+            'availability',
+            'هل يمكنكم التحقق من التوافر؟',
+            'نعم. أرسل تاريخي الوصول والمغادرة وعدد البالغين والأطفال والغرف المطلوبة.'),
+           ('ar',
+            'policies',
+            'ما موعد تسجيل الوصول؟',
+            'موعد تسجيل الوصول المدرج إرشادي؛ يُرجى تأكيد الترتيبات الحالية مع الفندق.'),
+           ('ar',
+            'facilities',
+            'ما المرافق المتاحة؟',
+            'تختلف المرافق حسب الفندق. يمكنني عرض المرافق المرتبطة بالفرع الذي تختاره.'),
+           ('ar',
+            'dining',
+            'هل أحتاج إلى حجز المطعم؟',
+            'تختلف شروط الحجز حسب المطعم، وتظهر عند توفرها في معلومات كل مطعم.'),
+           ('ar',
+            'offers',
+            'هل يمكن الجمع بين عرضين؟',
+            'تُعرض قواعد الجمع ضمن كل عرض عندما تكون مسجلة لدى الفندق.'),
+           ('ar',
+            'contact',
+            'هل يمكنكم تزويدي بجهة الاتصال الرسمية؟',
+            'بيانات الاتصال الرسمية غير مؤكدة بعد. يُرجى استخدام وسيلة اتصال منشورة من الفندق.'),
+           ('ar',
+            'transport',
+            'هل يمكن ترتيب النقل من المطار؟',
+            'تختلف خيارات النقل حسب الفندق. معلومات الخدمة إرشادية ويجب تأكيدها مع الفندق.'),
+           ('en',
+            'cleanliness',
+            'How clean is the hotel?',
+            'Club Privé by Rixos Sharm El Sheikh is rated 9.8 out of 10 for cleanliness (sample guest '
+            'rating, not an official score). Rooms are cleaned every day and linens and towels are changed '
+            'on request or every 3 days. Bathrooms and high-touch surfaces are disinfected at each service. '
+            'Pools and the beach area are cleaned and checked every day, and restaurants follow food-safety '
+            'rules with daily checks.'),
+           ('en',
+            'cleanliness',
+            'How often are the rooms cleaned?',
+            'Rooms are cleaned every day. Fresh towels and linen are provided on request, and linen is '
+            'changed every 3 days.'),
+           ('en',
+            'services',
+            'What services and facilities are available?',
+            'Club Privé by Rixos Sharm El Sheikh offers: Airport Transfers, Business Centre, Concierge Desk, '
+            'Daily Housekeeping, Diving and Snorkelling Centre, Doctor on Call, Evening Entertainment, '
+            'Fitness Centre, Free Wi-Fi, Gift Shop, Guest Parking, In-Room Dining, Laundry Service, Library '
+            'Lounge, Private Beach, Restaurants and Bars, Spa and Wellness Centre, Swimming Pools.'),
+           ('en',
+            'views',
+            'Which room views are available?',
+            'Club Privé by Rixos Sharm El Sheikh has rooms with these views: Garden View, Pool View, Sea '
+            'View. Ask me about a specific view and I will list the rooms.'),
+           ('en',
+            'views',
+            'Do you have sea view rooms?',
+            'Yes. Sea view rooms: Three Bedroom Garden Villa, Accessible One Bedroom Villa.'),
+           ('en',
+            'views',
+            'Do you have garden view rooms?',
+            'Yes. Garden view rooms: Garden Residence Villa.'),
+           ('en',
+            'views',
+            'Do you have pool view rooms?',
+            'Yes. Pool view rooms: Signature Private Pool Villa, One Bedroom Pool Villa, Two Bedroom Pool '
+            'Villa, Family Pool Villa, Four Bedroom Signature Villa.'),
+           ('en',
+            'location',
+            'Where is the hotel?',
+            'Club Privé by Rixos Sharm El Sheikh is in Sharm El Sheikh (Sharm El Sheikh, private villa '
+            'area).'),
+           ('en',
+            'best_for',
+            'Who is this hotel best for?',
+            'Club Privé by Rixos Sharm El Sheikh suits privacy seekers, large families, and special '
+            'occasions.'),
+           ('en', 'wifi', 'Is Wi-Fi free?', 'Yes. Free Wi-Fi is available in rooms and public areas.'),
+           ('en',
+            'beach',
+            'Is there a beach?',
+            'Yes. Club Privé by Rixos Sharm El Sheikh has a beach area with loungers; some services like '
+            'water sports cost extra.'),
+           ('en', 'pool', 'Does the hotel have a swimming pool?', 'Yes. '),
+           ('en',
+            'kids',
+            'Is the hotel good for children?',
+            'Family rooms are available, but no kids club is listed.'),
+           ('en', 'spa', 'Is there a spa or gym?', 'Yes. Spa and wellness centre. Fitness centre.'),
+           ('en',
+            'dining',
+            'What restaurants are there?',
+            'Restaurants: Villa Dining Room (International and Egyptian), The Courtyard (Mediterranean), '
+            'Palm Pavilion (Tea, coffee, and refreshments), Private Beach Grill (Seafood and grill).'),
+           ('en',
+            'transport',
+            'Do you offer airport transfer?',
+            'Yes, airport transfer can be arranged for an extra charge.'),
+           ('en', 'parking', 'Is there parking?', 'Yes, guest parking is available.'),
+           ('en', 'medical', 'Is there a doctor?', 'A doctor is on call 24 hours.'),
+           ('en',
+            'sample',
+            'Is this official Rixos information?',
+            'No. This is sample data made for a demo project, not official Rixos information.'),
+           ('ar',
+            'cleanliness',
+            'النظافة عندكم عاملة إزاي؟',
+            'تقييم النظافة في Club Privé by Rixos Sharm El Sheikh حوالي 9.8 من 10 (تقييم تجريبي مش رسمي). '
+            'الغرف بتتنضف كل يوم، والفوط والمفروشات بتتغير حسب الطلب أو كل 3 أيام، والحمامات والأسطح بتتعقم، '
+            'والمسابح والشاطئ بيتنضفوا ويتراجعوا كل يوم.'),
+           ('ar',
+            'cleanliness',
+            'الغرف بتتنضف كام مرة؟',
+            'الغرف بتتنضف كل يوم، ولو عايز فوط جديدة في أي وقت اطلبها من الاستقبال.'),
+           ('ar',
+            'services',
+            'ايه الخدمات والمرافق المتاحة؟',
+            'في Club Privé by Rixos Sharm El Sheikh متاح: بيزنس سنتر، ترفيه ليلي، توصيل من وإلى المطار، جيم، '
+            'خدمة غرف، دكتور تحت الطلب، ركن سيارات، سبا، شاطئ خاص، غطس وسنوركلينج، كونسيرج، لاونج للقراءة، '
+            'محل هدايا، مسابح، مطاعم وبارات، مغسلة، نظافة يومية للغرف، واي فاي مجاني.'),
+           ('ar',
+            'views',
+            'ايه الاطلالات المتاحة للغرف؟',
+            'في Club Privé by Rixos Sharm El Sheikh فيه غرف بإطلالات: إطلالة بحرية (ع البحر)، إطلالة على '
+            'الحديقة، إطلالة على المسبح. اسألني عن إطلالة معينة وأقولك الغرف.'),
+           ('ar',
+            'views',
+            'فيه غرف ع البحر؟',
+            'ايوه، غرف إطلالة بحرية: ثلاث غرف نوم حديقة فيلا، لذوي الاحتياجات غرفة نوم واحدة فيلا.'),
+           ('ar', 'views', 'فيه غرف اطلالة حديقة؟', 'ايوه، غرف إطلالة حديقة: حديقة ريزيدنس فيلا.'),
+           ('ar',
+            'views',
+            'فيه غرف اطلالة مسبح؟',
+            'ايوه، غرف إطلالة مسبح: سيجنتشر Private مسبح فيلا، غرفة نوم واحدة مسبح فيلا، غرفتين نوم مسبح '
+            'فيلا، عائلية مسبح فيلا، أربع غرف نوم سيجنتشر فيلا.'),
+           ('ar',
+            'location',
+            'الفندق فين؟',
+            'Club Privé by Rixos Sharm El Sheikh في شرم الشيخ (شرم الشيخ، منطقة الفيلات الخاصة).'),
+           ('ar',
+            'best_for',
+            'الفندق ده مناسب لمين؟',
+            'Club Privé by Rixos Sharm El Sheikh مناسب لـ اللي بيدوّر على الخصوصية والعائلات الكبيرة '
+            'والمناسبات.'),
+           ('ar', 'wifi', 'الواي فاي مجاني؟', 'ايوه، الواي فاي مجاني في الغرف والأماكن العامة.'),
+           ('ar',
+            'beach',
+            'فيه شاطئ؟',
+            'ايوه، فيه شاطئ بشماسي وكراسي، وبعض الأنشطة زي الرياضات المائية بمصاريف إضافية.'),
+           ('ar', 'pool', 'فيه مسبح؟', 'ايوه، فيه مسابح.'),
+           ('ar', 'kids', 'الفندق مناسب للأطفال؟', 'فيه غرف عائلية، بس مفيش نادي أطفال مسجل.'),
+           ('ar', 'spa', 'فيه سبا أو جيم؟', 'ايوه، سبا ومركز صحي. وجيم.'),
+           ('ar',
+            'dining',
+            'ايه المطاعم الموجودة؟',
+            'المطاعم: Villa Dining Room، The Courtyard، Palm Pavilion، Private Beach Grill.'),
+           ('ar', 'transport', 'فيه توصيل من المطار؟', 'ايوه، ممكن ترتيب توصيل من المطار بمصاريف إضافية.'),
+           ('ar', 'parking', 'فيه جراج؟', 'ايوه، فيه ركن سيارات للنزلاء.'),
+           ('ar', 'medical', 'فيه دكتور؟', 'ايوه، دكتور تحت الطلب 24 ساعة.'),
+           ('ar',
+            'sample',
+            'دي معلومات رسمية من ريكسوس؟',
+            'لا، دي بيانات تجريبية معمولة لمشروع تجريبي، مش معلومات رسمية من ريكسوس.')]},
+ {'name': 'Rixos Alamein',
+  'data_status': 'SAMPLE',
+  'cleanliness_score': 9.1,
+  'profile': {'description': 'A relaxed North Coast resort concept near Alamein, combining garden and '
+                             'sea-view accommodation with family suites, pools, dining, and beach '
+                             'activities.',
+              'category': 'Luxury coastal resort',
+              'star_rating': 5,
+              'highlights': ['North Coast setting',
+                             'Garden and sea-view rooms',
+                             'Family suites',
+                             'Pools and beach activities',
+                             'Cleanliness rating 9.1/10 (sample)',
+                             'Views: Garden View, Panoramic Sea View, Sea View'],
+              'check_in': '15:00',
+              'check_out': '12:00',
+              'reception_hours': '24-hour reception',
+              'accessibility': 'Accessibility information varies by room type and public area; confirm '
+                               'before arrival.',
+              'services_text': 'Services at Rixos Alamein: Airport Transfers, Babysitting Service, Beach '
+                               "Club, Business Centre, Children's Pool, Concierge Desk, Daily Housekeeping, "
+                               'Doctor on Call, Evening Entertainment, Fitness Centre, Free Wi-Fi, Gift '
+                               "Shop, Guest Parking, In-Room Dining, Kids' Club, Laundry Service, Private "
+                               'Beach, Restaurants and Bars, Spa and Wellness Centre, Sports Courts, '
+                               'Swimming Pools. Cleanliness rating (sample): 9.1/10. 24-hour reception. '
+                               'Location: Alamein, North Coast. Best for relaxed family beach holidays on a '
+                               'budget. Room views available: Garden View, Panoramic Sea View, Sea View.',
+              'website': None},
+  'services': [{'code': 'PRIVATE_BEACH',
+                'description': 'Indicative private beach service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '08:00-20:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SWIMMING_POOL',
+                'description': 'Indicative swimming pools service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '08:00-20:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'RESTAURANT',
+                'description': 'Indicative restaurants and bars service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SPA',
+                'description': 'Indicative spa and wellness centre service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': True,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'GYM',
+                'description': 'Indicative fitness centre service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'KIDS_CLUB',
+                'description': "Indicative kids' club service; operating arrangements vary seasonally.",
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'PARKING',
+                'description': 'Indicative guest parking service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'KIDS_POOL',
+                'description': "Indicative children's pool service; operating arrangements vary seasonally.",
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '08:00-20:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'BEACH_CLUB',
+                'description': 'Indicative beach club service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '08:00-20:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'ROOM_SERVICE',
+                'description': 'Indicative in-room dining service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'CONCIERGE',
+                'description': 'Indicative concierge desk service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'AIRPORT_TRANSFER',
+                'description': 'Indicative airport transfers service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'ENTERTAINMENT',
+                'description': 'Indicative evening entertainment service; operating arrangements vary '
+                               'seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SPORTS_COURTS',
+                'description': 'Indicative sports courts service; operating arrangements vary seasonally.',
+                'location': 'Resort grounds; exact location to be confirmed',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'WIFI_HOTEL',
+                'description': 'Free Wi-Fi in rooms and public areas.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '24 hours'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'HOUSEKEEPING',
+                'description': 'Daily room cleaning, fresh towels, and evening turndown on request.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'MEDICAL',
+                'description': 'Doctor on call and first-aid support, 24 hours.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '24 hours'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'SHOP',
+                'description': 'Souvenirs, beachwear, and daily essentials.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'BUSINESS_CENTER',
+                'description': 'Printing, copying, and work space for guests.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': False,
+                'available': True},
+               {'code': 'BABYSITTING',
+                'description': 'Babysitting on request with advance booking; extra charge.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': True,
+                'extra_charge': True,
+                'available': True},
+               {'code': 'LAUNDRY',
+                'description': 'Laundry and pressing service; additional charges may apply.',
+                'location': 'Resort grounds',
+                'hours': {'daily': '09:00-18:00'},
+                'reservation_required': False,
+                'extra_charge': True,
+                'available': True}],
+  'restaurants': [{'name': 'Alamein Market',
+                   'type': 'Buffet',
+                   'cuisine': 'International',
+                   'description': 'Alamein Market is a buffet venue at Rixos Alamein, serving international '
+                                  'in a relaxed resort setting. Menu, service times, and inclusion in meal '
+                                  'plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['BREAKFAST', 'DINNER'],
+                   'reservation_required': False,
+                   'extra_charge': False,
+                   'dress_code': 'Resort-smart attire'},
+                  {'name': 'Coastal Olive',
+                   'type': 'À La Carte',
+                   'cuisine': 'Mediterranean',
+                   'description': 'Coastal Olive is a à la carte venue at Rixos Alamein, serving '
+                                  'mediterranean in a relaxed resort setting. Menu, service times, and '
+                                  'inclusion in meal plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['DINNER'],
+                   'reservation_required': True,
+                   'extra_charge': True,
+                   'dress_code': 'Resort-smart attire'},
+                  {'name': 'Sea Glass Grill',
+                   'type': 'Seafood Grill',
+                   'cuisine': 'Seafood',
+                   'description': 'Sea Glass Grill is a seafood grill venue at Rixos Alamein, serving '
+                                  'seafood in a relaxed resort setting. Menu, service times, and inclusion '
+                                  'in meal plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['DINNER'],
+                   'reservation_required': False,
+                   'extra_charge': True,
+                   'dress_code': 'Resort-smart attire'},
+                  {'name': 'North Coast Café',
+                   'type': 'Café',
+                   'cuisine': 'Coffee and pastries',
+                   'description': 'North Coast Café is a café venue at Rixos Alamein, serving coffee and '
+                                  'pastries in a relaxed resort setting. Menu, service times, and inclusion '
+                                  'in meal plans should be confirmed with the hotel.',
+                   'location': 'Resort dining area; exact venue location to be confirmed',
+                   'hours': {'dinner': '18:30-22:00', 'breakfast': '07:00-10:30'},
+                   'meal_periods': ['DINNER'],
+                   'reservation_required': False,
+                   'extra_charge': True,
+                   'dress_code': 'Resort-smart attire'}],
+  'policies': [{'type': 'CHECK_IN',
+                'title': 'Arrival and departure',
+                'description': 'Check-in begins at 15:00 and check-out is by 12:00. Early arrival and late '
+                               'departure are subject to availability and may carry a charge.',
+                'conditions': {'check_in': '15:00', 'check_out': '12:00'}},
+               {'type': 'CANCELLATION',
+                'title': 'Cancellation',
+                'description': 'Flexible-rate bookings may be cancelled without charge until seven days '
+                               'before arrival. Later cancellation may incur a one-night charge; the booked '
+                               'rate terms take precedence.',
+                'conditions': {'late_fee': 'one night',
+                               'rate_plan_overrides': True,
+                               'free_cancellation_until_days': 7}},
+               {'type': 'MODIFICATION',
+                'title': 'Reservation changes',
+                'description': 'Reservation changes are subject to availability and the conditions of the '
+                               'selected rate. A change may alter the nightly price.',
+                'conditions': {'subject_to_availability': True}},
+               {'type': 'CHILDREN',
+                'title': 'Children and occupancy',
+                'description': 'Children are welcome. Maximum occupancy and child capacity vary by room '
+                               'type; each room category has its own listed capacity.',
+                'conditions': {'capacity_source': 'room_type'}},
+               {'type': 'EXTRA_BED',
+                'title': 'Extra beds and baby cots',
+                'description': 'Extra-bed and cot requests must be made in advance and are subject to room '
+                               'layout, availability, and any applicable charge.',
+                'conditions': {'pre_request': True}},
+               {'type': 'PETS',
+                'title': 'Pets',
+                'description': 'Pets are not accommodated, except where applicable law requires otherwise. '
+                               'Confirm service-animal arrangements directly with the hotel.',
+                'conditions': {'pets_allowed': False, 'service_animal_confirmation': True}},
+               {'type': 'SMOKING',
+                'title': 'Smoking',
+                'description': 'Guest rooms are non-smoking. Smoking is permitted only in designated outdoor '
+                               'areas where provided.',
+                'conditions': {'guest_rooms_smoking': False}},
+               {'type': 'DEPOSIT',
+                'title': 'Deposit and payment',
+                'description': 'A payment card may be requested to guarantee the stay, and a '
+                               'pre-authorisation may be taken at arrival. Actual requirements depend on the '
+                               'selected rate.',
+                'conditions': {'pre_authorisation': True, 'rate_plan_overrides': True}},
+               {'type': 'IDENTIFICATION',
+                'title': 'Guest identification',
+                'description': 'Each adult guest should present valid identification at check-in. '
+                               'Requirements for international guests may differ.',
+                'conditions': {'adult_identification': True}},
+               {'type': 'POOL',
+                'title': 'Pool and beach safety',
+                'description': 'Children must be supervised by a responsible adult in pool and beach areas. '
+                               'Facility hours and seasonal access are subject to posted notices.',
+                'conditions': {'children_supervision': True}},
+               {'type': 'DRESS_CODE',
+                'title': 'Restaurant dress',
+                'description': 'Resort-smart attire is requested in evening à la carte venues; swimwear is '
+                               'not suitable in indoor dining rooms.',
+                'conditions': {'evening_venues': 'resort-smart'}},
+               {'type': 'ACCESSIBILITY',
+                'title': 'Accessibility requests',
+                'description': 'Accessibility needs should be shared before arrival so the hotel can confirm '
+                               'the most suitable route, room, and assistance.',
+                'conditions': {'advance_notice_recommended': True}},
+               {'type': 'CLEANLINESS',
+                'title': 'Cleanliness and housekeeping',
+                'description': 'Rixos Alamein is rated 9.1 out of 10 for cleanliness (sample guest rating, '
+                               'not an official score). Rooms are cleaned every day and linens and towels '
+                               'are changed on request or every 3 days. Bathrooms and high-touch surfaces '
+                               'are disinfected at each service. Pools and the beach area are cleaned and '
+                               'checked every day, and restaurants follow food-safety rules with daily '
+                               'checks.',
+                'conditions': {'scale': 10, 'sample': True, 'cleanliness_score': 9.1}},
+               {'type': 'HYGIENE',
+                'title': 'Hygiene and safety',
+                'description': 'Hand sanitiser is available in public areas. Water and ice are treated. Pool '
+                               'water is tested several times a day. Staff follow daily hygiene checklists. '
+                               '(Sample data.)',
+                'conditions': {'pool_water_checks_per_day': 3}}],
+  'rooms': [{'name': 'Standard Room Garden View',
+             'name_ar': 'ستاندرد غرفة إطلالة على الحديقة',
+             'view': 'Garden View',
+             'bed': '1 King Bed',
+             'size_sqm': 35.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Standard Room Garden View is a standard room in the luxury coastal resort '
+                            'portfolio. The 35 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a garden '
+                            'view. The room includes an open sleeping and sitting area. Pool access, where '
+                            'offered, is through the linked facility or room feature. Layout, views, and '
+                            'amenities should be confirmed directly with the hotel.',
+             'description_ar': 'ستاندرد غرفة إطلالة على الحديقة: 35 متر مربع، سرير واحد كينج (سرير دبل '
+                               'كبير)، إطلالة على الحديقة. تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات '
+                               'تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Deluxe Room Sea View',
+             'name_ar': 'ديلوكس غرفة إطلالة بحرية',
+             'view': 'Sea View',
+             'bed': '1 King Bed',
+             'size_sqm': 36.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': False,
+             'description': 'Deluxe Room Sea View is a deluxe room in the luxury coastal resort portfolio. '
+                            'The 36 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It accommodates '
+                            'up to 2 adults and 1 children (3 guests total), with a sea view. The room '
+                            'includes an open sleeping and sitting area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'ديلوكس غرفة إطلالة بحرية: 36 متر مربع، سرير واحد كينج (سرير دبل كبير)، '
+                               'إطلالة بحرية (ع البحر). تتسع لحد 2 بالغين و1 أطفال. بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Premium Room Panoramic Sea View',
+             'name_ar': 'بريميوم غرفة إطلالة بانورامية على البحر',
+             'view': 'Panoramic Sea View',
+             'bed': '1 King Bed',
+             'size_sqm': 44.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Premium Room Panoramic Sea View is a premium room in the luxury coastal resort '
+                            'portfolio. The 44 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a panoramic '
+                            'sea view. The room includes an open sleeping and sitting area. Pool access, '
+                            'where offered, is through the linked facility or room feature. Layout, views, '
+                            'and amenities should be confirmed directly with the hotel.',
+             'description_ar': 'بريميوم غرفة إطلالة بانورامية على البحر: 44 متر مربع، سرير واحد كينج (سرير '
+                               'دبل كبير)، إطلالة بانورامية على البحر. تتسع لحد 2 بالغين و1 أطفال. فيها '
+                               'بلكونة. بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'One Bedroom Suite Garden View',
+             'name_ar': 'غرفة نوم واحدة جناح إطلالة على الحديقة',
+             'view': 'Garden View',
+             'bed': '1 King Bed',
+             'size_sqm': 57.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'One Bedroom Suite Garden View is a suite suite in the luxury coastal resort '
+                            'portfolio. The 57 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a garden '
+                            'view. The room includes a separate living area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'غرفة نوم واحدة جناح إطلالة على الحديقة: 57 متر مربع، سرير واحد كينج (سرير '
+                               'دبل كبير)، إطلالة على الحديقة. تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. فيها '
+                               'ركنة جلوس منفصلة. بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Junior Suite Sea View',
+             'name_ar': 'جناح جونيور إطلالة بحرية',
+             'view': 'Sea View',
+             'bed': '1 King Bed',
+             'size_sqm': 52.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Junior Suite Sea View is a junior suite suite in the luxury coastal resort '
+                            'portfolio. The 52 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 2 adults and 1 children (3 guests total), with a sea view. '
+                            'The room includes a separate living area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'جناح جونيور إطلالة بحرية: 52 متر مربع، سرير واحد كينج (سرير دبل كبير)، '
+                               'إطلالة بحرية (ع البحر). تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. فيها ركنة '
+                               'جلوس منفصلة. بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Family Suite Garden View',
+             'name_ar': 'عائلية جناح إطلالة على الحديقة',
+             'view': 'Garden View',
+             'bed': '1 King Bed',
+             'size_sqm': 64.0,
+             'max_adults': 3,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Family Suite Garden View is a family suite in the luxury coastal resort '
+                            'portfolio. The 64 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It '
+                            'accommodates up to 3 adults and 1 children (4 guests total), with a garden '
+                            'view. The room includes a separate living area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'عائلية جناح إطلالة على الحديقة: 64 متر مربع، سرير واحد كينج (سرير دبل كبير)، '
+                               'إطلالة على الحديقة. تتسع لحد 3 بالغين و1 أطفال. فيها بلكونة. فيها ركنة جلوس '
+                               'منفصلة. بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Accessible Deluxe Room',
+             'name_ar': 'لذوي الاحتياجات ديلوكس غرفة',
+             'view': 'Sea View',
+             'bed': '1 King Bed',
+             'size_sqm': 45.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Accessible Deluxe Room is a deluxe room in the luxury coastal resort portfolio. '
+                            'The 45 m² layout has 1 bedroom and 1 bathroom, with 1 king bed. It accommodates '
+                            'up to 2 adults and 1 children (3 guests total), with a sea view. The room '
+                            'includes an open sleeping and sitting area. Pool access, where offered, is '
+                            'through the linked facility or room feature. Layout, views, and amenities '
+                            'should be confirmed directly with the hotel.',
+             'description_ar': 'لذوي الاحتياجات ديلوكس غرفة: 45 متر مربع، سرير واحد كينج (سرير دبل كبير)، '
+                               'إطلالة بحرية (ع البحر). تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات '
+                               'تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Two Bedroom Family Suite',
+             'name_ar': 'غرفتين نوم عائلية جناح',
+             'view': 'Garden View',
+             'bed': '1 King Bed in Main Bedroom and Twin Beds in Second Bedroom',
+             'size_sqm': 72.0,
+             'max_adults': 5,
+             'max_children': 2,
+             'balcony': True,
+             'description': 'Two Bedroom Family Suite is a family suite in the luxury coastal resort '
+                            'portfolio. The 72 m² layout has 2 bedrooms and 2 bathrooms, with 1 king bed in '
+                            'main bedroom and twin beds in second bedroom. It accommodates up to 5 adults '
+                            'and 2 children (7 guests total), with a garden view. The room includes a '
+                            'separate living area and a dining area with a kitchenette. Pool access, where '
+                            'offered, is through the linked facility or room feature. Layout, views, and '
+                            'amenities should be confirmed directly with the hotel.',
+             'description_ar': 'غرفتين نوم عائلية جناح: 72 متر مربع، سرير كينج في غرفة النوم الرئيسية '
+                               'وسريرين في الغرف الإضافية، إطلالة على الحديقة. تتسع لحد 5 بالغين و2 أطفال. '
+                               'فيها بلكونة. فيها ركنة جلوس منفصلة. بيانات تجريبية للمشروع.',
+             'units': 8},
+            {'name': 'Superior Room Sea View Twin Beds',
+             'name_ar': 'سوبيريور غرفة سريرين منفصلين إطلالة على البحر',
+             'view': 'Sea View',
+             'bed': '2 Twin Beds',
+             'size_sqm': 38.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Superior Room Sea View Twin Beds is a superior room in the luxury beachfront '
+                            'resort portfolio. The 38 m² layout has 1 bedroom and 1 bathroom, with 2 twin '
+                            'beds. It accommodates up to 2 adults and 1 children (3 guests total), with a '
+                            'sea view. Layout, views, and amenities should be confirmed directly with the '
+                            'hotel.',
+             'description_ar': 'سوبيريور غرفة سريرين منفصلين: 38 متر مربع، سريرين منفصلين، إطلالة على البحر. '
+                               'تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Deluxe Room Pool View Twin Beds',
+             'name_ar': 'ديلوكس غرفة سريرين منفصلين إطلالة على المسبح',
+             'view': 'Pool View',
+             'bed': '2 Twin Beds',
+             'size_sqm': 40.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Deluxe Room Pool View Twin Beds is a deluxe room in the luxury beachfront '
+                            'resort portfolio. The 40 m² layout has 1 bedroom and 1 bathroom, with 2 twin '
+                            'beds. It accommodates up to 2 adults and 1 children (3 guests total), with a '
+                            'pool view. Layout, views, and amenities should be confirmed directly with the '
+                            'hotel.',
+             'description_ar': 'ديلوكس غرفة سريرين منفصلين: 40 متر مربع، سريرين منفصلين، إطلالة على المسبح. '
+                               'تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 25},
+            {'name': 'Premium Room Garden View Twin Beds',
+             'name_ar': 'بريميوم غرفة سريرين منفصلين إطلالة على الحديقة',
+             'view': 'Garden View',
+             'bed': '2 Twin Beds',
+             'size_sqm': 42.0,
+             'max_adults': 2,
+             'max_children': 1,
+             'balcony': True,
+             'description': 'Premium Room Garden View Twin Beds is a premium room in the luxury beachfront '
+                            'resort portfolio. The 42 m² layout has 1 bedroom and 1 bathroom, with 2 twin '
+                            'beds. It accommodates up to 2 adults and 1 children (3 guests total), with a '
+                            'garden view. Layout, views, and amenities should be confirmed directly with the '
+                            'hotel.',
+             'description_ar': 'بريميوم غرفة سريرين منفصلين: 42 متر مربع، سريرين منفصلين، إطلالة على '
+                               'الحديقة. تتسع لحد 2 بالغين و1 أطفال. فيها بلكونة. بيانات تجريبية للمشروع.',
+             'units': 25}],
+  'faqs': [('en',
+            'rooms',
+            'Which room types can I compare?',
+            'I can compare the room categories, occupancy, layout, outlook, and registered amenities shown '
+            'for this property.'),
+           ('en',
+            'family',
+            'Which rooms suit a family?',
+            'Room suitability depends on the registered adult and child capacity. Share your party size and '
+            'I can narrow the options.'),
+           ('en',
+            'rates',
+            'What is included in the rate?',
+            'Inclusions depend on the selected rate plan. The plan lists its meal basis, included services, '
+            'and conditions.'),
+           ('en',
+            'availability',
+            'Can you check availability?',
+            'Yes. Please share your check-in and check-out dates, number of adults, children, and rooms '
+            'required.'),
+           ('en',
+            'policies',
+            'What time is check-in?',
+            'The listed check-in time is indicative; please confirm current arrangements with the hotel.'),
+           ('en',
+            'facilities',
+            'What facilities are available?',
+            'Facilities vary by property. I can share the facilities linked to the hotel you select.'),
+           ('en',
+            'dining',
+            'Do I need to reserve a restaurant?',
+            'Reservation conditions vary by venue and are shown with each restaurant where specified.'),
+           ('en',
+            'offers',
+            'Can an offer be combined with another offer?',
+            'Combination rules are shown on each offer when the hotel has supplied them.'),
+           ('en',
+            'contact',
+            'Can you give me the official hotel contact?',
+            'Official contact details are not yet confirmed. Please use a contact channel published by the '
+            'hotel.'),
+           ('en',
+            'transport',
+            'Can you arrange airport transportation?',
+            'Transport options depend on the selected property. Service information is indicative and should '
+            'be confirmed with the hotel.'),
+           ('ar',
+            'rooms',
+            'ما أنواع الغرف التي يمكنني مقارنتها؟',
+            'يمكنني مقارنة فئات الغرف والسعة والتصميم والإطلالة والميزات المسجلة لهذا الفندق.'),
+           ('ar',
+            'family',
+            'ما الغرف المناسبة للعائلات؟',
+            'تعتمد ملاءمة الغرفة على السعة المسجلة للبالغين والأطفال. اذكر عدد أفراد مجموعتك لأساعدك في '
+            'تحديد الخيارات.'),
+           ('ar',
+            'rates',
+            'ما الذي يشمله السعر؟',
+            'تختلف المزايا حسب خطة السعر. توضح الخطة نوع الوجبات والخدمات المشمولة والشروط.'),
+           ('ar',
+            'availability',
+            'هل يمكنكم التحقق من التوافر؟',
+            'نعم. أرسل تاريخي الوصول والمغادرة وعدد البالغين والأطفال والغرف المطلوبة.'),
+           ('ar',
+            'policies',
+            'ما موعد تسجيل الوصول؟',
+            'موعد تسجيل الوصول المدرج إرشادي؛ يُرجى تأكيد الترتيبات الحالية مع الفندق.'),
+           ('ar',
+            'facilities',
+            'ما المرافق المتاحة؟',
+            'تختلف المرافق حسب الفندق. يمكنني عرض المرافق المرتبطة بالفرع الذي تختاره.'),
+           ('ar',
+            'dining',
+            'هل أحتاج إلى حجز المطعم؟',
+            'تختلف شروط الحجز حسب المطعم، وتظهر عند توفرها في معلومات كل مطعم.'),
+           ('ar',
+            'offers',
+            'هل يمكن الجمع بين عرضين؟',
+            'تُعرض قواعد الجمع ضمن كل عرض عندما تكون مسجلة لدى الفندق.'),
+           ('ar',
+            'contact',
+            'هل يمكنكم تزويدي بجهة الاتصال الرسمية؟',
+            'بيانات الاتصال الرسمية غير مؤكدة بعد. يُرجى استخدام وسيلة اتصال منشورة من الفندق.'),
+           ('ar',
+            'transport',
+            'هل يمكن ترتيب النقل من المطار؟',
+            'تختلف خيارات النقل حسب الفندق. معلومات الخدمة إرشادية ويجب تأكيدها مع الفندق.'),
+           ('en',
+            'cleanliness',
+            'How clean is the hotel?',
+            'Rixos Alamein is rated 9.1 out of 10 for cleanliness (sample guest rating, not an official '
+            'score). Rooms are cleaned every day and linens and towels are changed on request or every 3 '
+            'days. Bathrooms and high-touch surfaces are disinfected at each service. Pools and the beach '
+            'area are cleaned and checked every day, and restaurants follow food-safety rules with daily '
+            'checks.'),
+           ('en',
+            'cleanliness',
+            'How often are the rooms cleaned?',
+            'Rooms are cleaned every day. Fresh towels and linen are provided on request, and linen is '
+            'changed every 3 days.'),
+           ('en',
+            'services',
+            'What services and facilities are available?',
+            'Rixos Alamein offers: Airport Transfers, Babysitting Service, Beach Club, Business Centre, '
+            "Children's Pool, Concierge Desk, Daily Housekeeping, Doctor on Call, Evening Entertainment, "
+            "Fitness Centre, Free Wi-Fi, Gift Shop, Guest Parking, In-Room Dining, Kids' Club, Laundry "
+            'Service, Private Beach, Restaurants and Bars, Spa and Wellness Centre, Sports Courts, Swimming '
+            'Pools.'),
+           ('en',
+            'views',
+            'Which room views are available?',
+            'Rixos Alamein has rooms with these views: Garden View, Panoramic Sea View, Sea View. Ask me '
+            'about a specific view and I will list the rooms.'),
+           ('en',
+            'views',
+            'Do you have sea view rooms?',
+            'Yes. Sea view rooms: Deluxe Room Sea View, Premium Room Panoramic Sea View, Junior Suite Sea '
+            'View, Accessible Deluxe Room.'),
+           ('en',
+            'views',
+            'Do you have garden view rooms?',
+            'Yes. Garden view rooms: Standard Room Garden View, One Bedroom Suite Garden View, Family Suite '
+            'Garden View, Two Bedroom Family Suite.'),
+           ('en', 'views', 'Do you have pool view rooms?', 'No pool view rooms are listed for this hotel.'),
+           ('en', 'location', 'Where is the hotel?', 'Rixos Alamein is in Alamein (Alamein, North Coast).'),
+           ('en',
+            'best_for',
+            'Who is this hotel best for?',
+            'Rixos Alamein suits relaxed family beach holidays on a budget.'),
+           ('en', 'wifi', 'Is Wi-Fi free?', 'Yes. Free Wi-Fi is available in rooms and public areas.'),
+           ('en',
+            'beach',
+            'Is there a beach?',
+            'Yes. Rixos Alamein has a beach area with loungers; some services like water sports cost extra.'),
+           ('en', 'pool', 'Does the hotel have a swimming pool?', "Yes. There is also a children's pool."),
+           ('en',
+            'kids',
+            'Is the hotel good for children?',
+            "Yes. There is a kids club and a children's pool."),
+           ('en', 'spa', 'Is there a spa or gym?', 'Yes. Spa and wellness centre. Fitness centre.'),
+           ('en',
+            'dining',
+            'What restaurants are there?',
+            'Restaurants: Alamein Market (International), Coastal Olive (Mediterranean), Sea Glass Grill '
+            '(Seafood), North Coast Café (Coffee and pastries).'),
+           ('en',
+            'transport',
+            'Do you offer airport transfer?',
+            'Yes, airport transfer can be arranged for an extra charge.'),
+           ('en', 'parking', 'Is there parking?', 'Yes, guest parking is available.'),
+           ('en', 'medical', 'Is there a doctor?', 'A doctor is on call 24 hours.'),
+           ('en',
+            'sample',
+            'Is this official Rixos information?',
+            'No. This is sample data made for a demo project, not official Rixos information.'),
+           ('ar',
+            'cleanliness',
+            'النظافة عندكم عاملة إزاي؟',
+            'تقييم النظافة في Rixos Alamein حوالي 9.1 من 10 (تقييم تجريبي مش رسمي). الغرف بتتنضف كل يوم، '
+            'والفوط والمفروشات بتتغير حسب الطلب أو كل 3 أيام، والحمامات والأسطح بتتعقم، والمسابح والشاطئ '
+            'بيتنضفوا ويتراجعوا كل يوم.'),
+           ('ar',
+            'cleanliness',
+            'الغرف بتتنضف كام مرة؟',
+            'الغرف بتتنضف كل يوم، ولو عايز فوط جديدة في أي وقت اطلبها من الاستقبال.'),
+           ('ar',
+            'services',
+            'ايه الخدمات والمرافق المتاحة؟',
+            'في Rixos Alamein متاح: بيتش كلوب، بيزنس سنتر، ترفيه ليلي، توصيل من وإلى المطار، جيم، خدمة غرف، '
+            'دكتور تحت الطلب، رعاية أطفال، ركن سيارات، سبا، شاطئ خاص، كونسيرج، محل هدايا، مسابح، مسبح أطفال، '
+            'مطاعم وبارات، مغسلة، ملاعب، نادي أطفال، نظافة يومية للغرف، واي فاي مجاني.'),
+           ('ar',
+            'views',
+            'ايه الاطلالات المتاحة للغرف؟',
+            'في Rixos Alamein فيه غرف بإطلالات: إطلالة بانورامية على البحر، إطلالة بحرية (ع البحر)، إطلالة '
+            'على الحديقة. اسألني عن إطلالة معينة وأقولك الغرف.'),
+           ('ar',
+            'views',
+            'فيه غرف ع البحر؟',
+            'ايوه، غرف إطلالة بحرية: ديلوكس غرفة إطلالة بحرية، بريميوم غرفة إطلالة بانورامية على البحر، جناح '
+            'جونيور إطلالة بحرية، لذوي الاحتياجات ديلوكس غرفة.'),
+           ('ar',
+            'views',
+            'فيه غرف اطلالة حديقة؟',
+            'ايوه، غرف إطلالة حديقة: ستاندرد غرفة إطلالة على الحديقة، غرفة نوم واحدة جناح إطلالة على '
+            'الحديقة، عائلية جناح إطلالة على الحديقة، غرفتين نوم عائلية جناح.'),
+           ('ar', 'views', 'فيه غرف اطلالة مسبح؟', 'مفيش غرف إطلالة مسبح مسجلة في الفرع ده.'),
+           ('ar', 'location', 'الفندق فين؟', 'Rixos Alamein في العلمين (العلمين، الساحل الشمالي).'),
+           ('ar',
+            'best_for',
+            'الفندق ده مناسب لمين؟',
+            'Rixos Alamein مناسب لـ إجازات الشاطئ العائلية الهادية بسعر مناسب.'),
+           ('ar', 'wifi', 'الواي فاي مجاني؟', 'ايوه، الواي فاي مجاني في الغرف والأماكن العامة.'),
+           ('ar',
+            'beach',
+            'فيه شاطئ؟',
+            'ايوه، فيه شاطئ بشماسي وكراسي، وبعض الأنشطة زي الرياضات المائية بمصاريف إضافية.'),
+           ('ar', 'pool', 'فيه مسبح؟', 'ايوه، فيه مسابح ومسبح للأطفال.'),
+           ('ar', 'kids', 'الفندق مناسب للأطفال؟', 'ايوه، فيه نادي أطفال ومسبح للأطفال.'),
+           ('ar', 'spa', 'فيه سبا أو جيم؟', 'ايوه، سبا ومركز صحي. وجيم.'),
+           ('ar',
+            'dining',
+            'ايه المطاعم الموجودة؟',
+            'المطاعم: Alamein Market، Coastal Olive، Sea Glass Grill، North Coast Café.'),
+           ('ar', 'transport', 'فيه توصيل من المطار؟', 'ايوه، ممكن ترتيب توصيل من المطار بمصاريف إضافية.'),
+           ('ar', 'parking', 'فيه جراج؟', 'ايوه، فيه ركن سيارات للنزلاء.'),
+           ('ar', 'medical', 'فيه دكتور؟', 'ايوه، دكتور تحت الطلب 24 ساعة.'),
+           ('ar',
+            'sample',
+            'دي معلومات رسمية من ريكسوس؟',
+            'لا، دي بيانات تجريبية معمولة لمشروع تجريبي، مش معلومات رسمية من ريكسوس.')]}]
+
+
+# ======================= EXTRA SAMPLE DATA (read directly by rag_service, not loaded into the DB)
+# Scores are out of 10. Edit freely. All values are SAMPLE data.
+
+AMENITY_EN = {'AC': 'Air conditioning',
+ 'BALCONY': 'Balcony',
+ 'BATHTUB': 'Bathtub',
+ 'BEACHACCESS': 'Direct beach access',
+ 'BUTLER': 'Butler service',
+ 'COFFEE': 'Coffee machine',
+ 'CONNECT': 'Connecting rooms',
+ 'CRIB': 'Baby crib on request',
+ 'JACUZZI': 'Jacuzzi',
+ 'KITCHEN': 'Kitchenette',
+ 'LIVING': 'Separate living room',
+ 'LOUNGE': 'Club lounge access',
+ 'MINIBAR': 'Minibar',
+ 'POOLACCESS': 'Direct pool access',
+ 'PRIVPOOL': 'Private pool',
+ 'RAINSHOWER': 'Rain shower',
+ 'SAFE': 'In-room safe',
+ 'SEATING': 'Seating area',
+ 'TV': 'Smart TV',
+ 'WIFI': 'Free Wi-Fi'}
+
+AMENITY_AR = {'AC': 'تكييف',
+ 'BALCONY': 'بلكونة',
+ 'BATHTUB': 'بانيو',
+ 'BEACHACCESS': 'دخول مباشر للشاطئ',
+ 'BUTLER': 'خدمة باتلر',
+ 'COFFEE': 'ماكينة قهوة',
+ 'CONNECT': 'غرف متصلة',
+ 'CRIB': 'سرير أطفال عند الطلب',
+ 'JACUZZI': 'جاكوزي',
+ 'KITCHEN': 'مطبخ صغير',
+ 'LIVING': 'صالة منفصلة',
+ 'LOUNGE': 'دخول لاونج النادي',
+ 'MINIBAR': 'ميني بار',
+ 'POOLACCESS': 'دخول مباشر للمسبح',
+ 'PRIVPOOL': 'مسبح خاص',
+ 'RAINSHOWER': 'دش مطري',
+ 'SAFE': 'خزنة',
+ 'SEATING': 'ركنة جلوس',
+ 'TV': 'تلفزيون ذكي',
+ 'WIFI': 'واي فاي مجاني'}
+
+HOTEL_EXTRA = {'Club Privé by Rixos Sharm El Sheikh': {'ratings': {'cleanliness': 9.8,
+                                                     'facilities': 9.3,
+                                                     'family': 8.8,
+                                                     'food': 8.3,
+                                                     'location': 8.7,
+                                                     'service': 9.6,
+                                                     'value': 8.7}},
+ 'Rixos Alamein': {'ratings': {'cleanliness': 9.1,
+                               'facilities': 8.8,
+                               'family': 9.0,
+                               'food': 8.3,
+                               'location': 9.1,
+                               'service': 9.0,
+                               'value': 8.2}},
+ 'Rixos Montaza Alexandria': {'ratings': {'cleanliness': 9.3,
+                                          'facilities': 8.7,
+                                          'family': 9.8,
+                                          'food': 8.7,
+                                          'location': 8.9,
+                                          'service': 9.3,
+                                          'value': 9.0}},
+ 'Rixos Premium Alamein': {'ratings': {'cleanliness': 9.6,
+                                       'facilities': 9.4,
+                                       'family': 8.7,
+                                       'food': 8.4,
+                                       'location': 8.8,
+                                       'service': 9.5,
+                                       'value': 8.1}},
+ 'Rixos Premium Magawish Suites & Villas': {'ratings': {'cleanliness': 9.5,
+                                                        'facilities': 8.8,
+                                                        'family': 9.3,
+                                                        'food': 8.8,
+                                                        'location': 9.5,
+                                                        'service': 9.2,
+                                                        'value': 8.3}},
+ 'Rixos Premium Seagate': {'ratings': {'cleanliness': 9.4,
+                                       'facilities': 8.8,
+                                       'family': 8.6,
+                                       'food': 9.4,
+                                       'location': 9.3,
+                                       'service': 9.3,
+                                       'value': 8.1}},
+ 'Rixos Radamis Sharm El Sheikh': {'ratings': {'cleanliness': 9.2,
+                                               'facilities': 8.9,
+                                               'family': 9.6,
+                                               'food': 9.7,
+                                               'location': 8.9,
+                                               'service': 9.1,
+                                               'value': 8.7}},
+ 'Rixos Sharm El Sheikh': {'ratings': {'cleanliness': 9.4,
+                                       'facilities': 9.5,
+                                       'family': 9.2,
+                                       'food': 8.9,
+                                       'location': 8.7,
+                                       'service': 9.5,
+                                       'value': 8.0}}}
+
+ROOM_EXTRA = {('Club Privé by Rixos Sharm El Sheikh', 'Accessible One Bedroom Villa'): {'amenities': ['WIFI',
+                                                                                         'AC',
+                                                                                         'TV',
+                                                                                         'SAFE',
+                                                                                         'COFFEE',
+                                                                                         'MINIBAR',
+                                                                                         'SEATING',
+                                                                                         'BATHTUB',
+                                                                                         'RAINSHOWER',
+                                                                                         'LIVING',
+                                                                                         'CRIB',
+                                                                                         'CONNECT',
+                                                                                         'PRIVPOOL',
+                                                                                         'LOUNGE',
+                                                                                         'BUTLER',
+                                                                                         'JACUZZI'],
+                                                                           'room_rating': 9.9},
+ ('Club Privé by Rixos Sharm El Sheikh', 'Family Pool Villa'): {'amenities': ['WIFI',
+                                                                              'AC',
+                                                                              'TV',
+                                                                              'SAFE',
+                                                                              'COFFEE',
+                                                                              'MINIBAR',
+                                                                              'SEATING',
+                                                                              'BATHTUB',
+                                                                              'RAINSHOWER',
+                                                                              'LIVING',
+                                                                              'CRIB',
+                                                                              'CONNECT',
+                                                                              'PRIVPOOL',
+                                                                              'LOUNGE',
+                                                                              'BUTLER'],
+                                                                'room_rating': 9.9},
+ ('Club Privé by Rixos Sharm El Sheikh', 'Four Bedroom Signature Villa'): {'amenities': ['WIFI',
+                                                                                         'AC',
+                                                                                         'TV',
+                                                                                         'SAFE',
+                                                                                         'COFFEE',
+                                                                                         'MINIBAR',
+                                                                                         'SEATING',
+                                                                                         'BATHTUB',
+                                                                                         'RAINSHOWER',
+                                                                                         'LIVING',
+                                                                                         'CRIB',
+                                                                                         'CONNECT',
+                                                                                         'PRIVPOOL',
+                                                                                         'LOUNGE',
+                                                                                         'BUTLER',
+                                                                                         'JACUZZI'],
+                                                                           'room_rating': 9.9},
+ ('Club Privé by Rixos Sharm El Sheikh', 'Garden Residence Villa'): {'amenities': ['WIFI',
+                                                                                   'AC',
+                                                                                   'TV',
+                                                                                   'SAFE',
+                                                                                   'COFFEE',
+                                                                                   'MINIBAR',
+                                                                                   'SEATING',
+                                                                                   'BATHTUB',
+                                                                                   'RAINSHOWER',
+                                                                                   'LIVING',
+                                                                                   'PRIVPOOL',
+                                                                                   'LOUNGE',
+                                                                                   'BUTLER',
+                                                                                   'JACUZZI'],
+                                                                     'room_rating': 9.9},
+ ('Club Privé by Rixos Sharm El Sheikh', 'One Bedroom Pool Villa'): {'amenities': ['WIFI',
+                                                                                   'AC',
+                                                                                   'TV',
+                                                                                   'SAFE',
+                                                                                   'COFFEE',
+                                                                                   'MINIBAR',
+                                                                                   'SEATING',
+                                                                                   'BATHTUB',
+                                                                                   'RAINSHOWER',
+                                                                                   'LIVING',
+                                                                                   'CRIB',
+                                                                                   'CONNECT',
+                                                                                   'PRIVPOOL',
+                                                                                   'LOUNGE',
+                                                                                   'BUTLER',
+                                                                                   'JACUZZI'],
+                                                                     'room_rating': 9.9},
+ ('Club Privé by Rixos Sharm El Sheikh', 'Signature Private Pool Villa'): {'amenities': ['WIFI',
+                                                                                         'AC',
+                                                                                         'TV',
+                                                                                         'SAFE',
+                                                                                         'COFFEE',
+                                                                                         'MINIBAR',
+                                                                                         'SEATING',
+                                                                                         'BATHTUB',
+                                                                                         'RAINSHOWER',
+                                                                                         'LIVING',
+                                                                                         'PRIVPOOL',
+                                                                                         'LOUNGE',
+                                                                                         'BUTLER',
+                                                                                         'JACUZZI'],
+                                                                           'room_rating': 9.9},
+ ('Club Privé by Rixos Sharm El Sheikh', 'Three Bedroom Garden Villa'): {'amenities': ['WIFI',
+                                                                                       'AC',
+                                                                                       'TV',
+                                                                                       'SAFE',
+                                                                                       'COFFEE',
+                                                                                       'MINIBAR',
+                                                                                       'SEATING',
+                                                                                       'BATHTUB',
+                                                                                       'RAINSHOWER',
+                                                                                       'LIVING',
+                                                                                       'CRIB',
+                                                                                       'CONNECT',
+                                                                                       'PRIVPOOL',
+                                                                                       'LOUNGE',
+                                                                                       'BUTLER',
+                                                                                       'JACUZZI'],
+                                                                         'room_rating': 9.9},
+ ('Club Privé by Rixos Sharm El Sheikh', 'Two Bedroom Pool Villa'): {'amenities': ['WIFI',
+                                                                                   'AC',
+                                                                                   'TV',
+                                                                                   'SAFE',
+                                                                                   'COFFEE',
+                                                                                   'MINIBAR',
+                                                                                   'SEATING',
+                                                                                   'BATHTUB',
+                                                                                   'RAINSHOWER',
+                                                                                   'LIVING',
+                                                                                   'CRIB',
+                                                                                   'CONNECT',
+                                                                                   'PRIVPOOL',
+                                                                                   'LOUNGE',
+                                                                                   'BUTLER',
+                                                                                   'JACUZZI'],
+                                                                     'room_rating': 9.9},
+ ('Rixos Alamein', 'Accessible Deluxe Room'): {'amenities': ['WIFI',
+                                                             'AC',
+                                                             'TV',
+                                                             'SAFE',
+                                                             'COFFEE',
+                                                             'MINIBAR',
+                                                             'SEATING',
+                                                             'BALCONY',
+                                                             'BATHTUB',
+                                                             'RAINSHOWER'],
+                                               'room_rating': 8.9},
+ ('Rixos Alamein', 'Deluxe Room Sea View'): {'amenities': ['WIFI',
+                                                           'AC',
+                                                           'TV',
+                                                           'SAFE',
+                                                           'COFFEE',
+                                                           'MINIBAR',
+                                                           'SEATING',
+                                                           'BATHTUB',
+                                                           'RAINSHOWER'],
+                                             'room_rating': 8.7},
+ ('Rixos Alamein', 'Family Suite Garden View'): {'amenities': ['WIFI',
+                                                               'AC',
+                                                               'TV',
+                                                               'SAFE',
+                                                               'COFFEE',
+                                                               'MINIBAR',
+                                                               'SEATING',
+                                                               'BALCONY',
+                                                               'BATHTUB',
+                                                               'RAINSHOWER',
+                                                               'LIVING',
+                                                               'CRIB',
+                                                               'CONNECT'],
+                                                 'room_rating': 9.3},
+ ('Rixos Alamein', 'Junior Suite Sea View'): {'amenities': ['WIFI',
+                                                            'AC',
+                                                            'TV',
+                                                            'SAFE',
+                                                            'COFFEE',
+                                                            'MINIBAR',
+                                                            'SEATING',
+                                                            'BALCONY',
+                                                            'BATHTUB',
+                                                            'RAINSHOWER',
+                                                            'LIVING'],
+                                              'room_rating': 9.2},
+ ('Rixos Alamein', 'One Bedroom Suite Garden View'): {'amenities': ['WIFI',
+                                                                    'AC',
+                                                                    'TV',
+                                                                    'SAFE',
+                                                                    'COFFEE',
+                                                                    'MINIBAR',
+                                                                    'SEATING',
+                                                                    'BALCONY',
+                                                                    'BATHTUB',
+                                                                    'RAINSHOWER',
+                                                                    'LIVING',
+                                                                    'CRIB',
+                                                                    'CONNECT'],
+                                                      'room_rating': 9.3},
+ ('Rixos Alamein', 'Premium Room Panoramic Sea View'): {'amenities': ['WIFI',
+                                                                      'AC',
+                                                                      'TV',
+                                                                      'SAFE',
+                                                                      'COFFEE',
+                                                                      'MINIBAR',
+                                                                      'SEATING',
+                                                                      'BALCONY'],
+                                                        'room_rating': 8.9},
+ ('Rixos Alamein', 'Standard Room Garden View'): {'amenities': ['WIFI',
+                                                                'AC',
+                                                                'TV',
+                                                                'SAFE',
+                                                                'COFFEE',
+                                                                'MINIBAR',
+                                                                'SEATING',
+                                                                'BALCONY'],
+                                                  'room_rating': 8.9},
+ ('Rixos Alamein', 'Two Bedroom Family Suite'): {'amenities': ['WIFI',
+                                                               'AC',
+                                                               'TV',
+                                                               'SAFE',
+                                                               'COFFEE',
+                                                               'MINIBAR',
+                                                               'SEATING',
+                                                               'BALCONY',
+                                                               'BATHTUB',
+                                                               'RAINSHOWER',
+                                                               'LIVING',
+                                                               'CRIB',
+                                                               'CONNECT'],
+                                                 'room_rating': 9.3},
+ ('Rixos Montaza Alexandria', 'Club Superior Room'): {'amenities': ['WIFI',
+                                                                    'AC',
+                                                                    'TV',
+                                                                    'SAFE',
+                                                                    'COFFEE',
+                                                                    'MINIBAR',
+                                                                    'SEATING',
+                                                                    'BALCONY',
+                                                                    'BATHTUB',
+                                                                    'RAINSHOWER',
+                                                                    'LOUNGE'],
+                                                      'room_rating': 9.1},
+ ('Rixos Montaza Alexandria', 'Deluxe Room Park View (Nariman)'): {'amenities': ['WIFI',
+                                                                                 'AC',
+                                                                                 'TV',
+                                                                                 'SAFE',
+                                                                                 'COFFEE',
+                                                                                 'MINIBAR',
+                                                                                 'SEATING',
+                                                                                 'BALCONY',
+                                                                                 'BATHTUB',
+                                                                                 'RAINSHOWER'],
+                                                                   'room_rating': 9.1},
+ ('Rixos Montaza Alexandria', 'Deluxe Room Sea View (Nariman)'): {'amenities': ['WIFI',
+                                                                                'AC',
+                                                                                'TV',
+                                                                                'SAFE',
+                                                                                'COFFEE',
+                                                                                'MINIBAR',
+                                                                                'SEATING',
+                                                                                'BALCONY',
+                                                                                'BATHTUB',
+                                                                                'RAINSHOWER'],
+                                                                  'room_rating': 9.1},
+ ('Rixos Montaza Alexandria', 'Deluxe Suite Park View'): {'amenities': ['WIFI',
+                                                                        'AC',
+                                                                        'TV',
+                                                                        'SAFE',
+                                                                        'COFFEE',
+                                                                        'MINIBAR',
+                                                                        'SEATING',
+                                                                        'BATHTUB',
+                                                                        'RAINSHOWER',
+                                                                        'LIVING'],
+                                                          'room_rating': 9.2},
+ ('Rixos Montaza Alexandria', 'Deluxe Suite Sea View'): {'amenities': ['WIFI',
+                                                                       'AC',
+                                                                       'TV',
+                                                                       'SAFE',
+                                                                       'COFFEE',
+                                                                       'MINIBAR',
+                                                                       'SEATING',
+                                                                       'BATHTUB',
+                                                                       'RAINSHOWER',
+                                                                       'LIVING'],
+                                                         'room_rating': 9.3},
+ ('Rixos Montaza Alexandria', 'Family Duplex Suite'): {'amenities': ['WIFI',
+                                                                     'AC',
+                                                                     'TV',
+                                                                     'SAFE',
+                                                                     'COFFEE',
+                                                                     'MINIBAR',
+                                                                     'SEATING',
+                                                                     'BATHTUB',
+                                                                     'RAINSHOWER',
+                                                                     'LIVING',
+                                                                     'CRIB',
+                                                                     'CONNECT'],
+                                                       'room_rating': 9.3},
+ ('Rixos Montaza Alexandria', 'King Fouad Premium Room Sea View'): {'amenities': ['WIFI',
+                                                                                  'AC',
+                                                                                  'TV',
+                                                                                  'SAFE',
+                                                                                  'COFFEE',
+                                                                                  'MINIBAR',
+                                                                                  'SEATING',
+                                                                                  'BALCONY'],
+                                                                    'room_rating': 9.1},
+ ('Rixos Montaza Alexandria', 'One Bedroom Bungalow'): {'amenities': ['WIFI',
+                                                                      'AC',
+                                                                      'TV',
+                                                                      'SAFE',
+                                                                      'COFFEE',
+                                                                      'CRIB',
+                                                                      'CONNECT'],
+                                                        'room_rating': 8.9},
+ ('Rixos Montaza Alexandria', 'Premium Room Beach Access'): {'amenities': ['WIFI',
+                                                                           'AC',
+                                                                           'TV',
+                                                                           'SAFE',
+                                                                           'COFFEE',
+                                                                           'MINIBAR',
+                                                                           'SEATING',
+                                                                           'BALCONY',
+                                                                           'BEACHACCESS'],
+                                                             'room_rating': 9.1},
+ ('Rixos Montaza Alexandria', 'Salamlek Palace Grand Suite'): {'amenities': ['WIFI',
+                                                                             'AC',
+                                                                             'TV',
+                                                                             'SAFE',
+                                                                             'COFFEE',
+                                                                             'MINIBAR',
+                                                                             'SEATING',
+                                                                             'BALCONY',
+                                                                             'BATHTUB',
+                                                                             'RAINSHOWER',
+                                                                             'LIVING'],
+                                                               'room_rating': 9.4},
+ ('Rixos Montaza Alexandria', 'Salamlek Palace Royal Suite'): {'amenities': ['WIFI',
+                                                                             'AC',
+                                                                             'TV',
+                                                                             'SAFE',
+                                                                             'COFFEE',
+                                                                             'MINIBAR',
+                                                                             'SEATING',
+                                                                             'BALCONY',
+                                                                             'BATHTUB',
+                                                                             'RAINSHOWER',
+                                                                             'LIVING'],
+                                                               'room_rating': 9.6},
+ ('Rixos Montaza Alexandria', 'Three Bedroom Bungalow'): {'amenities': ['WIFI',
+                                                                        'AC',
+                                                                        'TV',
+                                                                        'SAFE',
+                                                                        'COFFEE',
+                                                                        'MINIBAR',
+                                                                        'SEATING',
+                                                                        'BATHTUB',
+                                                                        'RAINSHOWER',
+                                                                        'CRIB',
+                                                                        'CONNECT'],
+                                                          'room_rating': 9.1},
+ ('Rixos Montaza Alexandria', 'Two Bedroom Bungalow'): {'amenities': ['WIFI',
+                                                                      'AC',
+                                                                      'TV',
+                                                                      'SAFE',
+                                                                      'COFFEE',
+                                                                      'MINIBAR',
+                                                                      'SEATING',
+                                                                      'BATHTUB',
+                                                                      'RAINSHOWER',
+                                                                      'CRIB',
+                                                                      'CONNECT',
+                                                                      'BEACHACCESS'],
+                                                        'room_rating': 9.0},
+ ('Rixos Premium Alamein', 'Chalet Beach Front'): {'amenities': ['WIFI',
+                                                                 'AC',
+                                                                 'TV',
+                                                                 'SAFE',
+                                                                 'COFFEE',
+                                                                 'MINIBAR',
+                                                                 'SEATING',
+                                                                 'BEACHACCESS'],
+                                                   'room_rating': 9.2},
+ ('Rixos Premium Alamein', 'Club Junior Suite'): {'amenities': ['WIFI',
+                                                                'AC',
+                                                                'TV',
+                                                                'SAFE',
+                                                                'COFFEE',
+                                                                'MINIBAR',
+                                                                'SEATING',
+                                                                'BATHTUB',
+                                                                'RAINSHOWER',
+                                                                'LIVING',
+                                                                'LOUNGE'],
+                                                  'room_rating': 9.6},
+ ('Rixos Premium Alamein', 'Club Superior Room'): {'amenities': ['WIFI',
+                                                                 'AC',
+                                                                 'TV',
+                                                                 'SAFE',
+                                                                 'COFFEE',
+                                                                 'MINIBAR',
+                                                                 'SEATING',
+                                                                 'BALCONY',
+                                                                 'BATHTUB',
+                                                                 'RAINSHOWER',
+                                                                 'LOUNGE'],
+                                                   'room_rating': 9.4},
+ ('Rixos Premium Alamein', 'Deluxe Room King Bed'): {'amenities': ['WIFI',
+                                                                   'AC',
+                                                                   'TV',
+                                                                   'SAFE',
+                                                                   'COFFEE',
+                                                                   'MINIBAR',
+                                                                   'SEATING',
+                                                                   'BALCONY',
+                                                                   'BATHTUB',
+                                                                   'RAINSHOWER'],
+                                                     'room_rating': 9.4},
+ ('Rixos Premium Alamein', 'Deluxe Room Twin Beds'): {'amenities': ['WIFI',
+                                                                    'AC',
+                                                                    'TV',
+                                                                    'SAFE',
+                                                                    'COFFEE',
+                                                                    'MINIBAR',
+                                                                    'SEATING',
+                                                                    'BALCONY',
+                                                                    'BATHTUB',
+                                                                    'RAINSHOWER'],
+                                                      'room_rating': 9.4},
+ ('Rixos Premium Alamein', 'Deluxe Suite'): {'amenities': ['WIFI',
+                                                           'AC',
+                                                           'TV',
+                                                           'SAFE',
+                                                           'COFFEE',
+                                                           'MINIBAR',
+                                                           'SEATING',
+                                                           'BALCONY',
+                                                           'BATHTUB',
+                                                           'RAINSHOWER',
+                                                           'LIVING'],
+                                             'room_rating': 9.7},
+ ('Rixos Premium Alamein', 'Family Suite'): {'amenities': ['WIFI',
+                                                           'AC',
+                                                           'TV',
+                                                           'SAFE',
+                                                           'COFFEE',
+                                                           'MINIBAR',
+                                                           'SEATING',
+                                                           'BALCONY',
+                                                           'BATHTUB',
+                                                           'RAINSHOWER',
+                                                           'LIVING',
+                                                           'CRIB',
+                                                           'CONNECT'],
+                                             'room_rating': 9.8},
+ ('Rixos Premium Alamein', 'Junior Suite'): {'amenities': ['WIFI',
+                                                           'AC',
+                                                           'TV',
+                                                           'SAFE',
+                                                           'COFFEE',
+                                                           'MINIBAR',
+                                                           'SEATING',
+                                                           'BATHTUB',
+                                                           'RAINSHOWER',
+                                                           'LIVING'],
+                                             'room_rating': 9.5},
+ ('Rixos Premium Alamein', 'One Bedroom Suite'): {'amenities': ['WIFI',
+                                                                'AC',
+                                                                'TV',
+                                                                'SAFE',
+                                                                'COFFEE',
+                                                                'MINIBAR',
+                                                                'SEATING',
+                                                                'BATHTUB',
+                                                                'RAINSHOWER',
+                                                                'LIVING',
+                                                                'CRIB',
+                                                                'CONNECT'],
+                                                  'room_rating': 9.6},
+ ('Rixos Premium Alamein', 'Premium Room Panoramic View'): {'amenities': ['WIFI',
+                                                                          'AC',
+                                                                          'TV',
+                                                                          'SAFE',
+                                                                          'COFFEE',
+                                                                          'MINIBAR',
+                                                                          'SEATING',
+                                                                          'BALCONY'],
+                                                            'room_rating': 9.4},
+ ('Rixos Premium Alamein', 'Premium Suite Panoramic View'): {'amenities': ['WIFI',
+                                                                           'AC',
+                                                                           'TV',
+                                                                           'SAFE',
+                                                                           'COFFEE',
+                                                                           'MINIBAR',
+                                                                           'SEATING',
+                                                                           'BALCONY',
+                                                                           'BATHTUB',
+                                                                           'RAINSHOWER',
+                                                                           'LIVING'],
+                                                             'room_rating': 9.7},
+ ('Rixos Premium Alamein', 'Presidential Suite'): {'amenities': ['WIFI',
+                                                                 'AC',
+                                                                 'TV',
+                                                                 'SAFE',
+                                                                 'COFFEE',
+                                                                 'MINIBAR',
+                                                                 'SEATING',
+                                                                 'BALCONY',
+                                                                 'BATHTUB',
+                                                                 'RAINSHOWER',
+                                                                 'LIVING'],
+                                                   'room_rating': 9.9},
+ ('Rixos Premium Alamein', 'Royal Suite'): {'amenities': ['WIFI',
+                                                          'AC',
+                                                          'TV',
+                                                          'SAFE',
+                                                          'COFFEE',
+                                                          'MINIBAR',
+                                                          'SEATING',
+                                                          'BALCONY',
+                                                          'BATHTUB',
+                                                          'RAINSHOWER',
+                                                          'LIVING'],
+                                            'room_rating': 9.9},
+ ('Rixos Premium Alamein', 'Studio'): {'amenities': ['WIFI',
+                                                     'AC',
+                                                     'TV',
+                                                     'SAFE',
+                                                     'COFFEE',
+                                                     'MINIBAR',
+                                                     'SEATING',
+                                                     'BALCONY',
+                                                     'BATHTUB',
+                                                     'RAINSHOWER'],
+                                       'room_rating': 9.5},
+ ('Rixos Premium Alamein', 'Two Bedroom Suite'): {'amenities': ['WIFI',
+                                                                'AC',
+                                                                'TV',
+                                                                'SAFE',
+                                                                'COFFEE',
+                                                                'MINIBAR',
+                                                                'SEATING',
+                                                                'BATHTUB',
+                                                                'RAINSHOWER',
+                                                                'LIVING',
+                                                                'CRIB',
+                                                                'CONNECT'],
+                                                  'room_rating': 9.7},
+ ('Rixos Premium Magawish Suites & Villas', 'Deluxe Room Garden View King Bed'): {'amenities': ['WIFI',
+                                                                                                'AC',
+                                                                                                'TV',
+                                                                                                'SAFE',
+                                                                                                'COFFEE',
+                                                                                                'MINIBAR',
+                                                                                                'SEATING',
+                                                                                                'BALCONY',
+                                                                                                'BATHTUB',
+                                                                                                'RAINSHOWER'],
+                                                                                  'room_rating': 9.3},
+ ('Rixos Premium Magawish Suites & Villas', 'Deluxe Room Garden View Twin Bed'): {'amenities': ['WIFI',
+                                                                                                'AC',
+                                                                                                'TV',
+                                                                                                'SAFE',
+                                                                                                'COFFEE',
+                                                                                                'MINIBAR',
+                                                                                                'SEATING',
+                                                                                                'BALCONY',
+                                                                                                'BATHTUB',
+                                                                                                'RAINSHOWER'],
+                                                                                  'room_rating': 9.3},
+ ('Rixos Premium Magawish Suites & Villas', 'Executive Family Suite'): {'amenities': ['WIFI',
+                                                                                      'AC',
+                                                                                      'TV',
+                                                                                      'SAFE',
+                                                                                      'COFFEE',
+                                                                                      'MINIBAR',
+                                                                                      'SEATING',
+                                                                                      'BALCONY',
+                                                                                      'BATHTUB',
+                                                                                      'RAINSHOWER',
+                                                                                      'LIVING',
+                                                                                      'CRIB',
+                                                                                      'CONNECT'],
+                                                                        'room_rating': 9.7},
+ ('Rixos Premium Magawish Suites & Villas', 'Lagoon Deluxe Suite'): {'amenities': ['WIFI',
+                                                                                   'AC',
+                                                                                   'TV',
+                                                                                   'SAFE',
+                                                                                   'COFFEE',
+                                                                                   'MINIBAR',
+                                                                                   'SEATING',
+                                                                                   'BALCONY',
+                                                                                   'BATHTUB',
+                                                                                   'RAINSHOWER',
+                                                                                   'LIVING'],
+                                                                     'room_rating': 9.6},
+ ('Rixos Premium Magawish Suites & Villas', 'Lagoon Swim-up Suite'): {'amenities': ['WIFI',
+                                                                                    'AC',
+                                                                                    'TV',
+                                                                                    'SAFE',
+                                                                                    'COFFEE',
+                                                                                    'MINIBAR',
+                                                                                    'SEATING',
+                                                                                    'BATHTUB',
+                                                                                    'RAINSHOWER',
+                                                                                    'LIVING',
+                                                                                    'POOLACCESS'],
+                                                                      'room_rating': 9.5},
+ ('Rixos Premium Magawish Suites & Villas', 'Pool Villa'): {'amenities': ['WIFI',
+                                                                          'AC',
+                                                                          'TV',
+                                                                          'SAFE',
+                                                                          'COFFEE',
+                                                                          'MINIBAR',
+                                                                          'SEATING',
+                                                                          'BATHTUB',
+                                                                          'RAINSHOWER',
+                                                                          'LIVING',
+                                                                          'PRIVPOOL',
+                                                                          'LOUNGE',
+                                                                          'BUTLER',
+                                                                          'JACUZZI'],
+                                                            'room_rating': 9.8},
+ ('Rixos Premium Magawish Suites & Villas', 'Royal Villa'): {'amenities': ['WIFI',
+                                                                           'AC',
+                                                                           'TV',
+                                                                           'SAFE',
+                                                                           'COFFEE',
+                                                                           'MINIBAR',
+                                                                           'SEATING',
+                                                                           'BATHTUB',
+                                                                           'RAINSHOWER',
+                                                                           'LIVING',
+                                                                           'PRIVPOOL',
+                                                                           'LOUNGE',
+                                                                           'BUTLER',
+                                                                           'JACUZZI'],
+                                                             'room_rating': 9.8},
+ ('Rixos Premium Magawish Suites & Villas', 'Suite King Bed'): {'amenities': ['WIFI',
+                                                                              'AC',
+                                                                              'TV',
+                                                                              'SAFE',
+                                                                              'COFFEE',
+                                                                              'MINIBAR',
+                                                                              'SEATING',
+                                                                              'BALCONY',
+                                                                              'BATHTUB',
+                                                                              'RAINSHOWER',
+                                                                              'LIVING'],
+                                                                'room_rating': 9.6},
+ ('Rixos Premium Magawish Suites & Villas', 'Suite Twin Beds'): {'amenities': ['WIFI',
+                                                                               'AC',
+                                                                               'TV',
+                                                                               'SAFE',
+                                                                               'COFFEE',
+                                                                               'MINIBAR',
+                                                                               'SEATING',
+                                                                               'BALCONY',
+                                                                               'BATHTUB',
+                                                                               'RAINSHOWER',
+                                                                               'LIVING'],
+                                                                 'room_rating': 9.6},
+ ('Rixos Premium Magawish Suites & Villas', 'Superior Suite'): {'amenities': ['WIFI',
+                                                                              'AC',
+                                                                              'TV',
+                                                                              'SAFE',
+                                                                              'COFFEE',
+                                                                              'MINIBAR',
+                                                                              'SEATING',
+                                                                              'BALCONY',
+                                                                              'BATHTUB',
+                                                                              'RAINSHOWER',
+                                                                              'LIVING'],
+                                                                'room_rating': 9.7},
+ ('Rixos Premium Seagate', 'Deluxe Room Sea View'): {'amenities': ['WIFI',
+                                                                   'AC',
+                                                                   'TV',
+                                                                   'SAFE',
+                                                                   'COFFEE',
+                                                                   'MINIBAR',
+                                                                   'SEATING',
+                                                                   'BATHTUB',
+                                                                   'RAINSHOWER'],
+                                                     'room_rating': 9.0},
+ ('Rixos Premium Seagate', 'Family Room Garden View'): {'amenities': ['WIFI',
+                                                                      'AC',
+                                                                      'TV',
+                                                                      'SAFE',
+                                                                      'COFFEE',
+                                                                      'CRIB',
+                                                                      'CONNECT'],
+                                                        'room_rating': 9.0},
+ ('Rixos Premium Seagate', 'Junior Suite Sea View'): {'amenities': ['WIFI',
+                                                                    'AC',
+                                                                    'TV',
+                                                                    'SAFE',
+                                                                    'COFFEE',
+                                                                    'MINIBAR',
+                                                                    'SEATING',
+                                                                    'BALCONY',
+                                                                    'BATHTUB',
+                                                                    'RAINSHOWER',
+                                                                    'LIVING'],
+                                                      'room_rating': 9.5},
+ ('Rixos Premium Seagate', 'One Bedroom Family Suite'): {'amenities': ['WIFI',
+                                                                       'AC',
+                                                                       'TV',
+                                                                       'SAFE',
+                                                                       'COFFEE',
+                                                                       'MINIBAR',
+                                                                       'SEATING',
+                                                                       'BATHTUB',
+                                                                       'RAINSHOWER',
+                                                                       'LIVING',
+                                                                       'CRIB',
+                                                                       'CONNECT'],
+                                                         'room_rating': 9.4},
+ ('Rixos Premium Seagate', 'Premium Room Pool View'): {'amenities': ['WIFI',
+                                                                     'AC',
+                                                                     'TV',
+                                                                     'SAFE',
+                                                                     'COFFEE',
+                                                                     'MINIBAR',
+                                                                     'SEATING',
+                                                                     'BALCONY'],
+                                                       'room_rating': 9.2},
+ ('Rixos Premium Seagate', 'Superior Room Garden View'): {'amenities': ['WIFI',
+                                                                        'AC',
+                                                                        'TV',
+                                                                        'SAFE',
+                                                                        'COFFEE',
+                                                                        'MINIBAR',
+                                                                        'SEATING',
+                                                                        'BALCONY'],
+                                                          'room_rating': 9.2},
+ ('Rixos Premium Seagate', 'Swim-Up Junior Suite'): {'amenities': ['WIFI',
+                                                                   'AC',
+                                                                   'TV',
+                                                                   'SAFE',
+                                                                   'COFFEE',
+                                                                   'MINIBAR',
+                                                                   'SEATING',
+                                                                   'BATHTUB',
+                                                                   'RAINSHOWER',
+                                                                   'LIVING',
+                                                                   'POOLACCESS'],
+                                                     'room_rating': 9.4},
+ ('Rixos Premium Seagate', 'Two Bedroom Family Suite'): {'amenities': ['WIFI',
+                                                                       'AC',
+                                                                       'TV',
+                                                                       'SAFE',
+                                                                       'COFFEE',
+                                                                       'MINIBAR',
+                                                                       'SEATING',
+                                                                       'BALCONY',
+                                                                       'BATHTUB',
+                                                                       'RAINSHOWER',
+                                                                       'LIVING',
+                                                                       'CRIB',
+                                                                       'CONNECT'],
+                                                         'room_rating': 9.6},
+ ('Rixos Radamis Sharm El Sheikh', '2 Bedroom Deluxe Suite'): {'amenities': ['WIFI',
+                                                                             'AC',
+                                                                             'TV',
+                                                                             'SAFE',
+                                                                             'COFFEE',
+                                                                             'MINIBAR',
+                                                                             'SEATING',
+                                                                             'BALCONY',
+                                                                             'BATHTUB',
+                                                                             'RAINSHOWER',
+                                                                             'LIVING',
+                                                                             'CRIB',
+                                                                             'CONNECT'],
+                                                               'room_rating': 9.4},
+ ('Rixos Radamis Sharm El Sheikh', 'Deluxe Room Beach Side'): {'amenities': ['WIFI',
+                                                                             'AC',
+                                                                             'TV',
+                                                                             'SAFE',
+                                                                             'COFFEE',
+                                                                             'BALCONY',
+                                                                             'BATHTUB',
+                                                                             'RAINSHOWER',
+                                                                             'BEACHACCESS'],
+                                                               'room_rating': 9.0},
+ ('Rixos Radamis Sharm El Sheikh', 'Executive Suite Beach Side'): {'amenities': ['WIFI',
+                                                                                 'AC',
+                                                                                 'TV',
+                                                                                 'SAFE',
+                                                                                 'COFFEE',
+                                                                                 'MINIBAR',
+                                                                                 'SEATING',
+                                                                                 'BATHTUB',
+                                                                                 'RAINSHOWER',
+                                                                                 'LIVING',
+                                                                                 'BEACHACCESS'],
+                                                                   'room_rating': 9.2},
+ ('Rixos Radamis Sharm El Sheikh', 'Family Room Blue Planet'): {'amenities': ['WIFI',
+                                                                              'AC',
+                                                                              'TV',
+                                                                              'SAFE',
+                                                                              'COFFEE',
+                                                                              'MINIBAR',
+                                                                              'SEATING',
+                                                                              'BALCONY',
+                                                                              'CRIB',
+                                                                              'CONNECT'],
+                                                                'room_rating': 9.0},
+ ('Rixos Radamis Sharm El Sheikh', 'Family Room Tirana'): {'amenities': ['WIFI',
+                                                                         'AC',
+                                                                         'TV',
+                                                                         'SAFE',
+                                                                         'COFFEE',
+                                                                         'BALCONY',
+                                                                         'CRIB',
+                                                                         'CONNECT'],
+                                                           'room_rating': 9.0},
+ ('Rixos Radamis Sharm El Sheikh', 'Junior Suite Beach Side'): {'amenities': ['WIFI',
+                                                                              'AC',
+                                                                              'TV',
+                                                                              'SAFE',
+                                                                              'COFFEE',
+                                                                              'MINIBAR',
+                                                                              'SEATING',
+                                                                              'BALCONY',
+                                                                              'BATHTUB',
+                                                                              'RAINSHOWER',
+                                                                              'LIVING',
+                                                                              'BEACHACCESS'],
+                                                                'room_rating': 9.4},
+ ('Rixos Radamis Sharm El Sheikh', 'Junior Suite Blue Planet'): {'amenities': ['WIFI',
+                                                                               'AC',
+                                                                               'TV',
+                                                                               'SAFE',
+                                                                               'COFFEE',
+                                                                               'MINIBAR',
+                                                                               'SEATING',
+                                                                               'BATHTUB',
+                                                                               'RAINSHOWER',
+                                                                               'LIVING'],
+                                                                 'room_rating': 9.2},
+ ('Rixos Radamis Sharm El Sheikh', 'Junior Suite Tirana'): {'amenities': ['WIFI',
+                                                                          'AC',
+                                                                          'TV',
+                                                                          'SAFE',
+                                                                          'COFFEE',
+                                                                          'MINIBAR',
+                                                                          'SEATING',
+                                                                          'BALCONY',
+                                                                          'BATHTUB',
+                                                                          'RAINSHOWER',
+                                                                          'LIVING'],
+                                                            'room_rating': 9.3},
+ ('Rixos Radamis Sharm El Sheikh', 'Premium Room Beach Side'): {'amenities': ['WIFI',
+                                                                              'AC',
+                                                                              'TV',
+                                                                              'SAFE',
+                                                                              'COFFEE',
+                                                                              'MINIBAR',
+                                                                              'SEATING',
+                                                                              'BEACHACCESS'],
+                                                                'room_rating': 8.8},
+ ('Rixos Radamis Sharm El Sheikh', 'Presidential Suite Beach Side'): {'amenities': ['WIFI',
+                                                                                    'AC',
+                                                                                    'TV',
+                                                                                    'SAFE',
+                                                                                    'COFFEE',
+                                                                                    'MINIBAR',
+                                                                                    'SEATING',
+                                                                                    'BALCONY',
+                                                                                    'BATHTUB',
+                                                                                    'RAINSHOWER',
+                                                                                    'LIVING',
+                                                                                    'BEACHACCESS'],
+                                                                      'room_rating': 9.5},
+ ('Rixos Radamis Sharm El Sheikh', 'Queen Suite Beach Side'): {'amenities': ['WIFI',
+                                                                             'AC',
+                                                                             'TV',
+                                                                             'SAFE',
+                                                                             'COFFEE',
+                                                                             'MINIBAR',
+                                                                             'SEATING',
+                                                                             'BALCONY',
+                                                                             'BATHTUB',
+                                                                             'RAINSHOWER',
+                                                                             'LIVING',
+                                                                             'BEACHACCESS'],
+                                                               'room_rating': 9.4},
+ ('Rixos Radamis Sharm El Sheikh', 'Royal Suite Beach Side'): {'amenities': ['WIFI',
+                                                                             'AC',
+                                                                             'TV',
+                                                                             'SAFE',
+                                                                             'COFFEE',
+                                                                             'MINIBAR',
+                                                                             'SEATING',
+                                                                             'BATHTUB',
+                                                                             'RAINSHOWER',
+                                                                             'LIVING',
+                                                                             'BEACHACCESS'],
+                                                               'room_rating': 9.3},
+ ('Rixos Radamis Sharm El Sheikh', 'Senior Suite Beach Side'): {'amenities': ['WIFI',
+                                                                              'AC',
+                                                                              'TV',
+                                                                              'SAFE',
+                                                                              'COFFEE',
+                                                                              'MINIBAR',
+                                                                              'SEATING',
+                                                                              'BALCONY',
+                                                                              'BATHTUB',
+                                                                              'RAINSHOWER',
+                                                                              'LIVING',
+                                                                              'BEACHACCESS'],
+                                                                'room_rating': 9.4},
+ ('Rixos Radamis Sharm El Sheikh', 'Senior Suite Blue Planet'): {'amenities': ['WIFI',
+                                                                               'AC',
+                                                                               'TV',
+                                                                               'SAFE',
+                                                                               'COFFEE',
+                                                                               'MINIBAR',
+                                                                               'SEATING',
+                                                                               'BALCONY',
+                                                                               'BATHTUB',
+                                                                               'RAINSHOWER',
+                                                                               'LIVING'],
+                                                                 'room_rating': 9.3},
+ ('Rixos Radamis Sharm El Sheikh', 'Superior Room Beach Side'): {'amenities': ['WIFI',
+                                                                               'AC',
+                                                                               'TV',
+                                                                               'SAFE',
+                                                                               'COFFEE',
+                                                                               'MINIBAR',
+                                                                               'SEATING',
+                                                                               'BALCONY',
+                                                                               'BEACHACCESS'],
+                                                                 'room_rating': 9.0},
+ ('Rixos Radamis Sharm El Sheikh', 'Superior Room Blue Planet'): {'amenities': ['WIFI',
+                                                                                'AC',
+                                                                                'TV',
+                                                                                'SAFE',
+                                                                                'COFFEE',
+                                                                                'MINIBAR',
+                                                                                'SEATING',
+                                                                                'BALCONY'],
+                                                                  'room_rating': 9.0},
+ ('Rixos Radamis Sharm El Sheikh', 'Superior Room Tirana'): {'amenities': ['WIFI',
+                                                                           'AC',
+                                                                           'TV',
+                                                                           'SAFE',
+                                                                           'COFFEE',
+                                                                           'MINIBAR',
+                                                                           'SEATING',
+                                                                           'BALCONY'],
+                                                             'room_rating': 9.0},
+ ('Rixos Sharm El Sheikh', 'Accessible Deluxe Room'): {'amenities': ['WIFI',
+                                                                     'AC',
+                                                                     'TV',
+                                                                     'SAFE',
+                                                                     'COFFEE',
+                                                                     'MINIBAR',
+                                                                     'SEATING',
+                                                                     'BALCONY',
+                                                                     'BATHTUB',
+                                                                     'RAINSHOWER'],
+                                                       'room_rating': 9.2},
+ ('Rixos Sharm El Sheikh', 'Deluxe Room Sea View'): {'amenities': ['WIFI',
+                                                                   'AC',
+                                                                   'TV',
+                                                                   'SAFE',
+                                                                   'COFFEE',
+                                                                   'MINIBAR',
+                                                                   'SEATING',
+                                                                   'BATHTUB',
+                                                                   'RAINSHOWER'],
+                                                     'room_rating': 9.0},
+ ('Rixos Sharm El Sheikh', 'Family Pool View Suite'): {'amenities': ['WIFI',
+                                                                     'AC',
+                                                                     'TV',
+                                                                     'SAFE',
+                                                                     'COFFEE',
+                                                                     'MINIBAR',
+                                                                     'SEATING',
+                                                                     'BALCONY',
+                                                                     'BATHTUB',
+                                                                     'RAINSHOWER',
+                                                                     'LIVING',
+                                                                     'CRIB',
+                                                                     'CONNECT'],
+                                                       'room_rating': 9.5},
+ ('Rixos Sharm El Sheikh', 'Junior Suite Sea View'): {'amenities': ['WIFI',
+                                                                    'AC',
+                                                                    'TV',
+                                                                    'SAFE',
+                                                                    'COFFEE',
+                                                                    'MINIBAR',
+                                                                    'SEATING',
+                                                                    'BALCONY',
+                                                                    'BATHTUB',
+                                                                    'RAINSHOWER',
+                                                                    'LIVING'],
+                                                      'room_rating': 9.5},
+ ('Rixos Sharm El Sheikh', 'One Bedroom Garden Suite'): {'amenities': ['WIFI',
+                                                                       'AC',
+                                                                       'TV',
+                                                                       'SAFE',
+                                                                       'COFFEE',
+                                                                       'MINIBAR',
+                                                                       'SEATING',
+                                                                       'BALCONY',
+                                                                       'BATHTUB',
+                                                                       'RAINSHOWER',
+                                                                       'LIVING',
+                                                                       'CRIB',
+                                                                       'CONNECT'],
+                                                         'room_rating': 9.6},
+ ('Rixos Sharm El Sheikh', 'Premium Room Pool View'): {'amenities': ['WIFI',
+                                                                     'AC',
+                                                                     'TV',
+                                                                     'SAFE',
+                                                                     'COFFEE',
+                                                                     'MINIBAR',
+                                                                     'SEATING',
+                                                                     'BALCONY'],
+                                                       'room_rating': 9.2},
+ ('Rixos Sharm El Sheikh', 'Standard Room Garden View'): {'amenities': ['WIFI',
+                                                                        'AC',
+                                                                        'TV',
+                                                                        'SAFE',
+                                                                        'COFFEE',
+                                                                        'MINIBAR',
+                                                                        'SEATING',
+                                                                        'BALCONY'],
+                                                          'room_rating': 9.2},
+ ('Rixos Sharm El Sheikh', 'Two Bedroom Family Suite'): {'amenities': ['WIFI',
+                                                                       'AC',
+                                                                       'TV',
+                                                                       'SAFE',
+                                                                       'COFFEE',
+                                                                       'MINIBAR',
+                                                                       'SEATING',
+                                                                       'BALCONY',
+                                                                       'BATHTUB',
+                                                                       'RAINSHOWER',
+                                                                       'LIVING',
+                                                                       'CRIB',
+                                                                       'CONNECT'],
+                                                         'room_rating': 9.6},
+ ('Rixos Montaza Alexandria', 'Deluxe Room Sea View Twin Beds'): {'amenities': ['WIFI',
+                                                                                'AC',
+                                                                                'TV',
+                                                                                'SAFE',
+                                                                                'COFFEE',
+                                                                                'MINIBAR',
+                                                                                'SEATING',
+                                                                                'BALCONY',
+                                                                                'BATHTUB',
+                                                                                'RAINSHOWER',
+                                                                                'LOUNGE'],
+                                                                  'room_rating': 9.1},
+ ('Rixos Montaza Alexandria', 'Superior Room Park View Twin Beds'): {'amenities': ['WIFI',
+                                                                                   'AC',
+                                                                                   'TV',
+                                                                                   'SAFE',
+                                                                                   'COFFEE',
+                                                                                   'MINIBAR',
+                                                                                   'SEATING',
+                                                                                   'BALCONY',
+                                                                                   'BATHTUB',
+                                                                                   'RAINSHOWER',
+                                                                                   'LOUNGE'],
+                                                                     'room_rating': 9.1},
+ ('Rixos Montaza Alexandria', 'Standard Room Garden View Twin Beds'): {'amenities': ['WIFI',
+                                                                                     'AC',
+                                                                                     'TV',
+                                                                                     'SAFE',
+                                                                                     'COFFEE',
+                                                                                     'MINIBAR',
+                                                                                     'SEATING',
+                                                                                     'BALCONY',
+                                                                                     'BATHTUB',
+                                                                                     'RAINSHOWER',
+                                                                                     'LOUNGE'],
+                                                                       'room_rating': 9.1},
+ ('Rixos Premium Alamein', 'Superior Room Sea View Twin Beds'): {'amenities': ['WIFI',
+                                                                               'AC',
+                                                                               'TV',
+                                                                               'SAFE',
+                                                                               'COFFEE',
+                                                                               'MINIBAR',
+                                                                               'SEATING',
+                                                                               'BEACHACCESS'],
+                                                                 'room_rating': 9.2},
+ ('Rixos Premium Alamein', 'Premium Room Pool View Twin Beds'): {'amenities': ['WIFI',
+                                                                               'AC',
+                                                                               'TV',
+                                                                               'SAFE',
+                                                                               'COFFEE',
+                                                                               'MINIBAR',
+                                                                               'SEATING',
+                                                                               'BEACHACCESS'],
+                                                                 'room_rating': 9.2},
+ ('Rixos Premium Alamein', 'Standard Room Pool View Twin Beds'): {'amenities': ['WIFI',
+                                                                                'AC',
+                                                                                'TV',
+                                                                                'SAFE',
+                                                                                'COFFEE',
+                                                                                'MINIBAR',
+                                                                                'SEATING',
+                                                                                'BEACHACCESS'],
+                                                                  'room_rating': 9.2},
+ ('Rixos Premium Seagate', 'Superior Room Sea View Twin Beds'): {'amenities': ['WIFI',
+                                                                               'AC',
+                                                                               'TV',
+                                                                               'SAFE',
+                                                                               'COFFEE',
+                                                                               'MINIBAR',
+                                                                               'SEATING',
+                                                                               'BATHTUB',
+                                                                               'RAINSHOWER'],
+                                                                 'room_rating': 9.0},
+ ('Rixos Premium Seagate', 'Deluxe Room Pool View Twin Beds'): {'amenities': ['WIFI',
+                                                                              'AC',
+                                                                              'TV',
+                                                                              'SAFE',
+                                                                              'COFFEE',
+                                                                              'MINIBAR',
+                                                                              'SEATING',
+                                                                              'BATHTUB',
+                                                                              'RAINSHOWER'],
+                                                                'room_rating': 9.0},
+ ('Rixos Premium Seagate', 'Standard Room Garden View Twin Beds'): {'amenities': ['WIFI',
+                                                                                  'AC',
+                                                                                  'TV',
+                                                                                  'SAFE',
+                                                                                  'COFFEE',
+                                                                                  'MINIBAR',
+                                                                                  'SEATING',
+                                                                                  'BATHTUB',
+                                                                                  'RAINSHOWER'],
+                                                                    'room_rating': 9.0},
+ ('Rixos Premium Seagate', 'Family Room Sea View Twin Beds'): {'amenities': ['WIFI',
+                                                                             'AC',
+                                                                             'TV',
+                                                                             'SAFE',
+                                                                             'COFFEE',
+                                                                             'MINIBAR',
+                                                                             'SEATING',
+                                                                             'BATHTUB',
+                                                                             'RAINSHOWER'],
+                                                               'room_rating': 9.0},
+ ('Rixos Premium Magawish Suites & Villas', 'Superior Room Sea View Twin Beds'): {'amenities': ['WIFI',
+                                                                                                'AC',
+                                                                                                'TV',
+                                                                                                'SAFE',
+                                                                                                'COFFEE',
+                                                                                                'MINIBAR',
+                                                                                                'SEATING',
+                                                                                                'BALCONY',
+                                                                                                'BATHTUB',
+                                                                                                'RAINSHOWER'],
+                                                                                  'room_rating': 9.3},
+ ('Rixos Premium Magawish Suites & Villas', 'Deluxe Room Pool View Twin Beds'): {'amenities': ['WIFI',
+                                                                                               'AC',
+                                                                                               'TV',
+                                                                                               'SAFE',
+                                                                                               'COFFEE',
+                                                                                               'MINIBAR',
+                                                                                               'SEATING',
+                                                                                               'BALCONY',
+                                                                                               'BATHTUB',
+                                                                                               'RAINSHOWER'],
+                                                                                 'room_rating': 9.3},
+ ('Rixos Premium Magawish Suites & Villas', 'Premium Room Lagoon View Twin Beds'): {'amenities': ['WIFI',
+                                                                                                  'AC',
+                                                                                                  'TV',
+                                                                                                  'SAFE',
+                                                                                                  'COFFEE',
+                                                                                                  'MINIBAR',
+                                                                                                  'SEATING',
+                                                                                                  'BALCONY',
+                                                                                                  'BATHTUB',
+                                                                                                  'RAINSHOWER'],
+                                                                                    'room_rating': 9.3},
+ ('Rixos Radamis Sharm El Sheikh', 'Superior Room Sea View Twin Beds'): {'amenities': ['WIFI',
+                                                                                       'AC',
+                                                                                       'TV',
+                                                                                       'SAFE',
+                                                                                       'COFFEE',
+                                                                                       'MINIBAR',
+                                                                                       'SEATING',
+                                                                                       'BALCONY',
+                                                                                       'BATHTUB',
+                                                                                       'RAINSHOWER',
+                                                                                       'LIVING',
+                                                                                       'CRIB',
+                                                                                       'CONNECT'],
+                                                                         'room_rating': 9.4},
+ ('Rixos Radamis Sharm El Sheikh', 'Deluxe Room Pool View Twin Beds'): {'amenities': ['WIFI',
+                                                                                      'AC',
+                                                                                      'TV',
+                                                                                      'SAFE',
+                                                                                      'COFFEE',
+                                                                                      'MINIBAR',
+                                                                                      'SEATING',
+                                                                                      'BALCONY',
+                                                                                      'BATHTUB',
+                                                                                      'RAINSHOWER',
+                                                                                      'LIVING',
+                                                                                      'CRIB',
+                                                                                      'CONNECT'],
+                                                                        'room_rating': 9.4},
+ ('Rixos Radamis Sharm El Sheikh', 'Standard Room Garden View Twin Beds'): {'amenities': ['WIFI',
+                                                                                          'AC',
+                                                                                          'TV',
+                                                                                          'SAFE',
+                                                                                          'COFFEE',
+                                                                                          'MINIBAR',
+                                                                                          'SEATING',
+                                                                                          'BALCONY',
+                                                                                          'BATHTUB',
+                                                                                          'RAINSHOWER',
+                                                                                          'LIVING',
+                                                                                          'CRIB',
+                                                                                          'CONNECT'],
+                                                                            'room_rating': 9.4},
+ ('Rixos Sharm El Sheikh', 'Superior Room Sea View Twin Beds'): {'amenities': ['WIFI',
+                                                                               'AC',
+                                                                               'TV',
+                                                                               'SAFE',
+                                                                               'COFFEE',
+                                                                               'MINIBAR',
+                                                                               'SEATING',
+                                                                               'BALCONY',
+                                                                               'BATHTUB',
+                                                                               'RAINSHOWER'],
+                                                                 'room_rating': 9.2},
+ ('Rixos Sharm El Sheikh', 'Deluxe Room Pool View Twin Beds'): {'amenities': ['WIFI',
+                                                                              'AC',
+                                                                              'TV',
+                                                                              'SAFE',
+                                                                              'COFFEE',
+                                                                              'MINIBAR',
+                                                                              'SEATING',
+                                                                              'BALCONY',
+                                                                              'BATHTUB',
+                                                                              'RAINSHOWER'],
+                                                                'room_rating': 9.2},
+ ('Rixos Sharm El Sheikh', 'Standard Room Garden View Twin Beds'): {'amenities': ['WIFI',
+                                                                                  'AC',
+                                                                                  'TV',
+                                                                                  'SAFE',
+                                                                                  'COFFEE',
+                                                                                  'MINIBAR',
+                                                                                  'SEATING',
+                                                                                  'BALCONY',
+                                                                                  'BATHTUB',
+                                                                                  'RAINSHOWER'],
+                                                                    'room_rating': 9.2},
+ ('Rixos Sharm El Sheikh', 'Family Room Sea View Twin Beds'): {'amenities': ['WIFI',
+                                                                             'AC',
+                                                                             'TV',
+                                                                             'SAFE',
+                                                                             'COFFEE',
+                                                                             'MINIBAR',
+                                                                             'SEATING',
+                                                                             'BALCONY',
+                                                                             'BATHTUB',
+                                                                             'RAINSHOWER'],
+                                                               'room_rating': 9.2},
+ ('Rixos Alamein', 'Superior Room Sea View Twin Beds'): {'amenities': ['WIFI',
+                                                                       'AC',
+                                                                       'TV',
+                                                                       'SAFE',
+                                                                       'COFFEE',
+                                                                       'MINIBAR',
+                                                                       'SEATING',
+                                                                       'BALCONY',
+                                                                       'BATHTUB',
+                                                                       'RAINSHOWER'],
+                                                         'room_rating': 8.9},
+ ('Rixos Alamein', 'Deluxe Room Pool View Twin Beds'): {'amenities': ['WIFI',
+                                                                      'AC',
+                                                                      'TV',
+                                                                      'SAFE',
+                                                                      'COFFEE',
+                                                                      'MINIBAR',
+                                                                      'SEATING',
+                                                                      'BALCONY',
+                                                                      'BATHTUB',
+                                                                      'RAINSHOWER'],
+                                                        'room_rating': 8.9},
+ ('Rixos Alamein', 'Premium Room Garden View Twin Beds'): {'amenities': ['WIFI',
+                                                                         'AC',
+                                                                         'TV',
+                                                                         'SAFE',
+                                                                         'COFFEE',
+                                                                         'MINIBAR',
+                                                                         'SEATING',
+                                                                         'BALCONY',
+                                                                         'BATHTUB',
+                                                                         'RAINSHOWER'],
+                                                           'room_rating': 8.9}}

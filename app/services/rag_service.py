@@ -1,17 +1,20 @@
-"""RAG layer for the hotel chatbot (version 2).
+"""RAG layer for the hotel chatbot (version 3).
 
 hotel data -> text chunks -> embeddings (Ollama bge-m3) -> rag_index.json -> retrieval -> friendly answer.
 
-What is new compared to version 1:
-  * Searches ALL hotels (no more sticking to the last hotel of the chat).
-    If the customer names a city or a hotel, only that city/hotel is searched.
-  * Chunks are bilingual (English + Arabic, including Egyptian words like "ع البحر").
-  * New chunks: services, room views, restaurants, cleanliness, city summaries,
-    all-hotels list, cleanliness ranking.
-  * Hybrid search: embeddings + keyword match. If Ollama embeddings fail, keyword search still works.
-  * Friendly replies for greetings, thanks, and rude/confused messages (no model needed).
-  * Replies in the customer's language (Arabic or English) and never invents facts.
-  * Price / booking / offer questions are left to the old exact code path (returns None).
+What is new in version 3 (the "understand, don't memorise" fixes):
+  * ONE tolerant text cleaner (`norm`): glued letters, stretched letters, hamza/ya/ta marbuta, diacritics.
+  * ONE fuzzy matcher (`fuzzy_word_hit`, Damerau-Levenshtein) used for city AND hotel names, so
+    "فالغردقة" / "فاالغردقة" / "الغرقدة" / "hurgada" / "sharem" all resolve without a hand-written alias each.
+  * ONE rule for when the chat history may be used (`history_allowed`). A greeting, an off-topic
+    question, a "where are your branches" question or a complete "best hotel" question NEVER inherits
+    a city/hotel from the old messages. A real follow-up ("them", "فيهم", "طب في العلمين") does,
+    and then it covers EVERY item of the previous answer (no fixed [:3]).
+  * Small talk is detected by meaning (categories + leftover words), not by exact sentences, in every language.
+  * Off-topic questions get a polite "I only answer about hotels" in the language of the question.
+  * The model (Qwen) reads the message FIRST: small talk / off topic / intent / city / hotel.
+    Its output is only used to choose WHAT to look up; every name, number and price still comes from the database.
+  * No "None/10": missing scores are skipped or shown as "not recorded".
 """
 import json
 import logging
@@ -64,6 +67,11 @@ RAG_TOP_K = int(os.getenv("RAG_TOP_K", "6"))
 
 _INDEX: list[dict] | None = None
 
+CITY_AR = {
+    "Alexandria": "الإسكندرية", "Alamein": "العلمين", "New Alamein": "العلمين الجديدة",
+    "Sharm El Sheikh": "شرم الشيخ", "Hurghada": "الغردقة",
+}
+
 HOTEL_AR = {
     "Club Privé by Rixos Sharm El Sheikh": "كلوب بريفيه باي ريكسوس شرم الشيخ",
     "Rixos Alamein": "ريكسوس العلمين",
@@ -78,10 +86,19 @@ HOTEL_AR = {
 
 # ---------------------------------------------------------------- helpers
 def norm(text: str) -> str:
+    """Tolerant cleaner used for EVERY comparison in this file.
+
+    lower-case, no diacritics/tatweel, one form of alef/ya/ta marbuta, and:
+      "فاالغردقة" -> "فالغردقه"   (doubled alef)
+      "ككككددة"   -> "كددة"      (3+ repeated letters collapse to one)
+      "hiii"      -> "hi"
+    Digits are never collapsed (1000 stays 1000)."""
     t = (text or "").lower()
     t = re.sub(r"[\u064b-\u065f\u0670\u0640]", "", t)
     t = re.sub("[أإآ]", "ا", t)
     t = t.replace("ى", "ي").replace("ة", "ه").replace("é", "e")
+    t = re.sub(r"ا{2,}", "ا", t)
+    t = re.sub(r"([^\W\d_])\1{2,}", r"\1", t)
     return t
 
 
@@ -110,6 +127,112 @@ def tokens(text: str) -> set[str]:
             continue
         out.add(w)
     return out
+
+
+# ------------------------------------------------ fuzzy word matching (typos + glued letters)
+def _dl(a: str, b: str) -> int:
+    """Damerau-Levenshtein distance: one typo, one missing/extra letter or one swapped pair = 1."""
+    if a == b:
+        return 0
+    la, lb = len(a), len(b)
+    if not la or not lb:
+        return max(la, lb)
+    d = [[0] * (lb + 1) for _ in range(la + 1)]
+    for i in range(la + 1):
+        d[i][0] = i
+    for j in range(lb + 1):
+        d[0][j] = j
+    for i in range(1, la + 1):
+        for j in range(1, lb + 1):
+            c = 0 if a[i - 1] == b[j - 1] else 1
+            d[i][j] = min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + c)
+            if i > 1 and j > 1 and a[i - 1] == b[j - 2] and a[i - 2] == b[j - 1]:
+                d[i][j] = min(d[i][j], d[i - 2][j - 2] + 1)
+    return d[la][lb]
+
+
+_AR_PREFIXES = ("وبال", "وال", "بال", "فال", "كال", "لل", "ال", "و", "ب", "ف", "ل", "ك")  # longest first
+# English words that are one typo away from a place name but are NOT a place name.
+COMMON_LATIN = {"share", "charm", "sharp", "shark", "shame", "shard", "price", "prime", "pride",
+                "drive", "privy", "prove", "alert", "flex", "apex", "alexa"}
+
+
+def _word_variants(w: str):
+    yield w
+    for p in _AR_PREFIXES:
+        if w.startswith(p) and len(w) - len(p) >= 3:
+            yield w[len(p):]
+
+
+def _default_tol(alias: str) -> int:
+    n = len(alias)
+    if re.search(r"[a-z]", alias):
+        return 0 if n <= 5 else (1 if n <= 7 else 2)
+    return 0 if n <= 4 else (1 if n <= 6 else 2)
+
+
+def fuzzy_word_hit(word: str, alias: str, tol: int | None = None) -> bool:
+    """True when `word` is `alias` with typos / glued Arabic prefixes / extra letters glued around it."""
+    tol = _default_tol(alias) if tol is None else tol
+    L = len(alias)
+    if re.search(r"[a-z]", alias):
+        if word in COMMON_LATIN and word != alias:
+            return False
+        return abs(len(word) - L) <= tol and _dl(word, alias) <= tol
+    for v in _word_variants(word):
+        if abs(len(v) - L) <= tol and _dl(v, alias) <= tol:
+            return True
+    if L >= 5:  # alias sitting inside a longer word: "فاالغردقة", "بالمنتزهه"
+        for size in (L - 1, L, L + 1):
+            for i in range(0, len(word) - size + 1):
+                if _dl(word[i:i + size], alias) <= tol:
+                    return True
+    return False
+
+
+# (alias, cities, tolerance) - tolerance None = automatic from the length of the alias
+FUZZY_CITY_WORDS = [
+    ("غردقه", {"Hurghada"}, None), ("hurghada", {"Hurghada"}, None),
+    ("اسكندريه", {"Alexandria"}, None), ("سكندريه", {"Alexandria"}, None),
+    ("alexandria", {"Alexandria"}, None), ("alex", {"Alexandria"}, None),
+    ("شرم", {"Sharm El Sheikh"}, None), ("sharm", {"Sharm El Sheikh"}, 1),
+    ("علمين", {"Alamein", "New Alamein"}, None), ("alamein", {"Alamein", "New Alamein"}, None),
+]
+FUZZY_HOTEL_WORDS = [
+    ("montaza", "Rixos Montaza Alexandria", None), ("منتزه", "Rixos Montaza Alexandria", None),
+    ("seagate", "Rixos Premium Seagate", None), ("سيجيت", "Rixos Premium Seagate", None),
+    ("magawish", "Rixos Premium Magawish Suites & Villas", None), ("مجاويش", "Rixos Premium Magawish Suites & Villas", None),
+    ("radamis", "Rixos Radamis Sharm El Sheikh", None), ("راداميس", "Rixos Radamis Sharm El Sheikh", None),
+    ("prive", "Club Privé by Rixos Sharm El Sheikh", 0), ("بريفيه", "Club Privé by Rixos Sharm El Sheikh", None),
+]
+
+
+def _word_hits(w: str):
+    hotels, cities = set(), set()
+    for alias, name, tol in FUZZY_HOTEL_WORDS:
+        if fuzzy_word_hit(w, alias, tol):
+            hotels.add(name)
+    for alias, cs, tol in FUZZY_CITY_WORDS:
+        if fuzzy_word_hit(w, alias, tol):
+            cities |= set(cs)
+    return hotels, cities
+
+
+def _fuzzy_scope(m: str):
+    """Typo/glue tolerant hotel or city detection on an already normalised message."""
+    hotels, cities = set(), set()
+    words = re.findall(r"[a-z\u0600-\u06ff]{3,}", m)
+    for w in words:
+        h, c = _word_hits(w)
+        hotels |= h
+        cities |= c
+    if hotels:
+        return {"hotels": hotels, "cities": None}
+    if cities:
+        if cities == {"Alamein", "New Alamein"} and any(w == "new" or fuzzy_word_hit(w, "جديده") for w in words):
+            cities = {"New Alamein"}
+        return {"hotels": None, "cities": cities}
+    return None
 
 
 # ---------------------------------------------------------- 1) DB -> chunks
@@ -194,8 +317,10 @@ def build_chunks(db: Session) -> list[dict]:
                 score = (pol.conditions or {}).get("cleanliness_score")
                 if score is not None:
                     clean_rank.append((float(score), h.name, name_ar))
+                # never write "None/10" into the text the model reads
+                score_txt = f"Cleanliness score: {float(score):g}/10 (sample). " if score is not None else ""
                 chunks.append({**meta, "kind": "cleanliness", "text": (
-                    f"{head}. Cleanliness and hygiene / النظافة والتعقيم. Cleanliness score: {score}/10 (sample). {pol.description}")})
+                    f"{head}. Cleanliness and hygiene / النظافة والتعقيم. {score_txt}{pol.description}")})
             else:
                 chunks.append({**meta, "kind": "policy", "text": f"{head}. Policy ({pol.policy_type}): {pol.title}. {pol.description}"})
         for f in h.faqs:
@@ -286,20 +411,62 @@ HOTEL_ALIASES = [  # (alias, hotel name)
     ("radamis", "Rixos Radamis Sharm El Sheikh"), ("راداميس", "Rixos Radamis Sharm El Sheikh"),
     ("prive", "Club Privé by Rixos Sharm El Sheikh"), ("بريفيه", "Club Privé by Rixos Sharm El Sheikh"),
 ]
+_CITY_PREFIX = r"(?:ال|وال|بال|فال|كال|لل|ل|ب|و|ف)?"
+_LETTER = r"a-z\u0600-\u06ff"
+
+
+def _city_rx(alias: str):
+    return re.compile(r"(?<![" + _LETTER + r"])" + _CITY_PREFIX + re.escape(alias) + r"(?![" + _LETTER + r"])")
+
+
+def _hotels_in_message(m: str) -> set:
+    """Every hotel named in the message. The longest name wins, so
+    "كلوب بريفيه باي ريكسوس شرم الشيخ" is not also read as "ريكسوس شرم الشيخ"."""
+    pairs = [(norm(a), n) for a, n in HOTEL_ALIASES]
+    pairs += [(norm(ar), en) for en, ar in HOTEL_AR.items()]
+    pairs += [(norm(en), en) for en in HOTEL_AR]
+    pairs = [(a, n) for a, n in pairs if a]
+    pairs.sort(key=lambda x: -len(x[0]))
+    text, found = m, set()
+    for alias, name in pairs:
+        pos = text.find(alias)
+        while pos >= 0:
+            found.add(name)
+            text = text[:pos] + (" " * len(alias)) + text[pos + len(alias):]
+            pos = text.find(alias)
+    return found
 
 
 def detect_scope(message: str):
+    """Hotel / city named IN THIS MESSAGE (never from the history).
+
+    Order: exact hotel names -> typo-tolerant hotel words -> exact city (with glued prefixes)
+    -> typo-tolerant city words. So "فالغردقة", "فاالغردقة", "الغرقدة", "hurgada", "sharem" all work."""
     m = norm(message)
-    hotel_names = {name for alias, name in HOTEL_ALIASES if alias in m}
+    hotel_names = _hotels_in_message(m)
     if hotel_names:
         return {"hotels": hotel_names, "cities": None}
-    found: set = set()
-    for alias, cities in CITY_ALIASES:
-        if re.search(r"(?<![a-z\u0600-\u06ff])(?:ال|وال|بال|لل|ل|ب|و)?" + re.escape(alias), m):
-            found |= set(cities)
-    if found:
-        return {"hotels": None, "cities": found}
+    fz = _fuzzy_scope(m)
+    if fz and fz["hotels"]:
+        return fz
+    for alias, cities in CITY_ALIASES:  # longest first: first match wins, so "العلمين الجديدة" is not also "العلمين"
+        if _city_rx(alias).search(m):
+            return {"hotels": None, "cities": set(cities)}
+    if fz:
+        return fz
     return {"hotels": None, "cities": None}
+
+
+def _cities_in_message(m: str) -> set:
+    """All cities named (exact or fuzzy), for "compare Sharm and Hurghada"."""
+    out: set = set()
+    for alias, cs in CITY_ALIASES:
+        if _city_rx(alias).search(m):
+            out |= set(cs)
+    fz = _fuzzy_scope(m)
+    if fz and fz["cities"]:
+        out |= set(fz["cities"])
+    return out
 
 
 KIND_HINTS = [
@@ -317,37 +484,216 @@ PRICE_WORDS = re.compile(
     r"ليله|ليالي|nights?\b")
 
 
-# ------------------------------------------------------ 5) friendly small talk
-def small_talk(message: str, arabic: bool) -> str | None:
-    m = norm(message).strip(" ؟?!.,،")
-    if re.search(r"غبي|غبيه|حمار|بيئه|زباله|stupid|dumb|idiot|useless|you suck|waste", m):
-        return ("أنا آسف لو ما فهمتكش كويس. قولّي تحب تعرف إيه بالظبط (غرف، إطلالات، نظافة، خدمات، مطاعم) وأنا أساعدك."
-                if arabic else
-                "I'm sorry if I did not get that right. Tell me what you would like to know (rooms, views, cleanliness, services, restaurants) and I will help.")
-    if re.fullmatch(r"(شكرا|شكرا جزيلا|مرسي|تسلم|تسلمي|ميرسي|thanks|thank you|thx|ty)( .*)?", m):
-        return ("العفو! لو محتاج أي حاجة تانية أنا هنا." if arabic else "You're welcome! I'm here if you need anything else.")
-    if re.fullmatch(r"(باي|مع السلامه|سلام|bye|goodbye|see you)", m):
-        return ("مع السلامة! نتمنى نشوفك قريب." if arabic else "Goodbye! Hope to see you soon.")
-    if re.fullmatch(r"(انت مين|انتي مين|مين انت|who are you|what are you)", m):
-        return ("أنا مساعد النزلاء، بساعدك تعرف عن الفروع والغرف والإطلالات والنظافة والخدمات والمطاعم."
-                if arabic else
-                "I'm the guest assistant. I can help with branches, rooms, views, cleanliness, services and restaurants.")
-    if re.fullmatch(r"(ازيك|ازيكم|عامل ايه|عامل اي|عامله ايه|اخبارك ايه|how are you|how are you doing|whats up|what's up)", m):
-        return ("الحمد لله تمام! أقدر أساعدك في إيه النهاردة؟" if arabic else "I'm doing well, thank you! How can I help you today?")
-    if re.fullmatch(r"(hi|hello|hey|اهلا|اهلا وسهلا|مرحبا|السلام عليكم|صباح الخير|مساء الخير|good morning|good evening)", m):
-        return ("أهلاً بيك! تحب تعرف إيه عن الفنادق والغرف؟" if arabic else "Hello! What would you like to know about our hotels and rooms?")
-    if re.fullmatch(r"(مش فاهم|مش فاهمه|ايه ده|ايه|what|huh|\?+)", m):
-        return ("آسف لو كلامي مكنش واضح. قولي سؤالك تاني بكلمات بسيطة وأنا أرد عليك."
-                if arabic else "Sorry if I was not clear. Please ask again in a few simple words and I will answer.")
+# ------------------------------------------- is this about hotels at all? (on normalised text)
+STRONG_DOMAIN = re.compile(
+    r"فندق|فنادق|فرع|فروع|منتجع|ريزورت|غرف|اوض|جناح|اجنحه|سويت|فيلا|فيلات|سرير|اطلال|بلكون|تراس|"
+    r"حجز|احجز|عرض|عروض|خصم|سعر|اسعار|بكام|بكم|تكلف|ليله|ليالي|نظاف|نضاف|خدمات|مرافق|مطعم|مطاعم|فطار|"
+    r"مسبح|شاطي|سبا|جيم|واي ?فاي|وايفاي|انترنت|مطار|ريكسوس|الغاء|سياس|تشيك|نزيل|نجوم|تدخين|حيوان|ماساج|ساونا|جاكوزي|باركينج|"
+    r"غداء|عشاء|افطار|اقامه|ريسبشن|استقبال|عنوان|موقع|لوكيشن|"
+    r"\b(?:hotels?|rooms?|suites?|villas?|bungalows?|rixos|branch(?:es)?|resort|spa|gym|pool|beach|restaurants?|"
+    r"breakfast|dinner|reservation|check-?in|check-?out|nights?|guests?|stay|view|beds?|balcony|terrace|"
+    r"amenit\w*|facilit\w*|services?|clean\w*|wifi|wi-fi|internet|airport|parking|prices?|rates?|offers?|"
+    r"discounts?|cheap\w*|expensive|polic(?:y|ies)|cancel\w*|location|address|phone|smok\w*|pets?|massage|sauna|lunch|reception)\b")
+WEAK_DOMAIN = re.compile(
+    r"كام|بكام|بكم|ارخص|اغلي|اغلا|افضل|احسن|انسب|ارشح|رخيص|غالي|قارن|الفرق|بحر|اطفال|ضيف|ترتيب|"
+    r"\b(?:best|cheap\w*|compare|comparison|difference|recommend\w*|how much|cost|book|reserve|kids|children|sea|rank(?:ing)?|"
+    r"ocean|family|sleeps?)\b")
+HOTEL_DOMAIN = re.compile(STRONG_DOMAIN.pattern + "|" + WEAK_DOMAIN.pattern)  # kept for old callers
+
+# "where are your branches / how many branches / list the branches": an overview, never about the old city
+OVERVIEW_Q = re.compile(
+    r"(فين|وين|اين|where).{0,25}(فروع|فرع|فنادق|فندق|branches|branch|hotels|hotel|locations|location|مدن|cities)|"
+    r"(فروع|فرع|فنادق|branches|hotels|locations|مدن|cities).{0,25}(فين|وين|اين|where)|"
+    r"(كل|جميع|all|list|اسماء|قائمه|اعرض|وريني|show( me)?)\s*(ال)?(فروع|فنادق|branches|hotels)|"
+    r"(ايه|اي|which|what)\s*(ال)?(فروع|فنادق|مدن|branches|hotels|cities)|فروعكم|your (?:branches|hotels|locations)")
+GLOBAL_CUE = re.compile(
+    r"كل (?:ال)?(?:فروع|فنادق)|اي فرع|اي فندق|في كل|بشكل عام|بصفه عامه|"
+    r"\ball (?:the |your )?(?:hotels|branches)|\bany (?:hotel|branch)|\bevery\b|\boverall\b|in general")
+# real follow-up wording: it points back at the previous answer
+REF_CUE = re.compile(
+    r"فيهم|منهم|بينهم|عنهم|بتوعهم|مميزاتهم|تفاصيلهم|الاتنين|كلهم|\bهما\b|دول|\bدي\b|\bده\b|\bدا\b|فيها\b|عنها|عنه\b|"
+    r"بتاعه|بتاعها|سعرها|سعره|مميزاتها|نفس|اللي (?:كنا|قلت|فات)|زي ما|كمان|برضو|"
+    r"\b(?:them|those|these|it|its|their|that one|this one|there|same|both|also)\b|what about|how about|and in\b")
+REF_PLURAL = re.compile(
+    r"فيهم|منهم|بينهم|عنهم|بتوعهم|مميزاتهم|تفاصيلهم|الاتنين|كلهم|\bهما\b|دول|الفروع دي|الفنادق دي|"
+    r"\b(?:them|those|these|their|both|all of)\b")
+FOLLOW_START = re.compile(r"^(?:طب|طيب|وبعدين|ثم|اه و|وكمان|و كمان|و |and |then |so |what about|how about)")
+# a complete question that stands on its own ("best hotel", "cheapest branch")
+COMPLETE_Q = re.compile(
+    r"(افضل|احسن|اغلي|اغلا|ارخص|انظف|انسب|best|cheapest|cleanest|top|most expensive)\s*(?:ال)?\s*(فرع|فندق|فروع|فنادق|hotel|branch|hotels|branches)")
+
+
+def history_allowed(message: str) -> bool:
+    """ONE rule for when old messages may supply a hotel/city.
+
+    NO  : "where are your branches", "all hotels", a complete "best hotel" question.
+    YES : the message points back ("them", "فيهم", "طب في العلمين", "ايه مميزاتهم").
+    Else: only a short fragment ("بكام", "والخدمات") continues the thread; a full question does not."""
+    m = norm(message)
+    if OVERVIEW_Q.search(m) or GLOBAL_CUE.search(m):
+        return False
+    if REF_CUE.search(m) or FOLLOW_START.search(m):
+        return True
+    if COMPLETE_Q.search(m):
+        return False
+    return len(re.findall(r"\w+", m)) <= 4
+
+
+def _scope_from_history(message: str, history) -> dict:
+    """Scope named in the message; otherwise (only if `history_allowed`) the scope of the nearest of the
+    last 4 messages. A previous answer that listed N hotels gives all N, never a fixed first 3."""
+    own = detect_scope(message)
+    if own["hotels"] or own["cities"] or not history_allowed(message):
+        return own
+    for item in reversed((history or [])[-4:]):
+        sc = detect_scope(item.get("content") or "")
+        if sc["hotels"] or sc["cities"]:
+            return sc
+    return own
+
+
+def looks_offtopic(message: str) -> bool:
+    """No hotel word, no city/hotel, no follow-up wording at all (used when the model is not available)."""
+    m = norm(message)
+    sc = detect_scope(message)
+    return not (STRONG_DOMAIN.search(m) or WEAK_DOMAIN.search(m) or sc["hotels"] or sc["cities"]
+                or REF_CUE.search(m) or FOLLOW_START.search(m))
+
+
+OFFTOPIC_AR = "أنا مساعد مخصص للرد على أسئلة الفنادق والغرف بس. لو عندك أي استفسار عن الفروع أو الغرف أو الأسعار أنا موجود."
+OFFTOPIC_EN = "I can only answer questions about our hotels and rooms. If you have any question about our branches, rooms or prices, I'm happy to help."
+
+
+def offtopic_reply(arabic: bool) -> str:
+    return OFFTOPIC_AR if arabic else OFFTOPIC_EN
+
+
+# ------------------------------------------------------ 5) friendly small talk (by meaning, any language)
+_TALK = [  # order matters: each match is removed so the leftover words can be counted
+    ("rude", re.compile(r"غبي|غبيه|حمار|بيئه|زباله|stupid|dumb|idiot|useless|you suck|waste")),
+    ("about", re.compile(r"انت مين|انتي مين|مين انت|اسمك ايه|اسمك اي|ايه اسمك|\bwho are you\b|\bwhat are you\b|what is your name|"
+                         r"whats your name|your name|بتعمل(?:ي)? ايه|بتعمل(?:ي)? اي\b|تقدر تعمل ايه|تقدر تساعدني|تساعدني في ايه|"
+                         r"what can you do|how can you help|can you help me")),
+    ("how", re.compile(r"ازيك|ازيكم|ازي حالك|عامل(?:ه)? ايه|عامل(?:ه)? اي\b|عاملين ايه|اخبارك|ايه الاخبار|ايه اخبارك|كيف حالك|"
+                       r"كيفك|شلونك|how are you|how r u|how are u|hows it going|how is it going|what.?s up|whats up|"
+                       r"how do you do|como estas|que tal|comment ca va|comment allez|wie gehts|wie geht|come stai|tudo bem")),
+    ("thanks", re.compile(r"شكرا|شكر|مرسي|ميرسي|تسلم|تسلمي|thanks|thank you|thx|\bty\b|gracias|merci|danke|grazie|obrigad[oa]|shukran")),
+    ("bye", re.compile(r"مع السلامه|باي|\bbye\b|goodbye|see you|adios|au revoir|tschuss|arrivederci|tchau|الي اللقاء")),
+    ("greeting", re.compile(r"السلام عليكم|سلام عليكم|وعليكم السلام|وعليكم|اهلا|اهلين|مرحبا|مرحبتين|هلا|هاي|صباح الخير|صباح النور|"
+                            r"مساء الخير|مساء النور|صباح الفل|صباح الورد|صباح القشطه|مساء الفل|\bhello\b|\bhi\b|\bhey\b|good (?:morning|evening|afternoon|night)|hola|"
+                            r"buenos dias|buenas tardes|buenas noches|buenas|bonjour|bonsoir|salut|\bhallo\b|guten (?:tag|morgen|abend)|"
+                            r"ciao|buongiorno|\bola\b|bom dia|boa tarde|boa noite|\bhej\b|merhaba|selam|namaste|konnichiwa|ni hao|"
+                            r"nihao|你好|您好|привет|здравствуйте|こんにちは|안녕하세요|안녕|\bsalam\b|\bhowdy\b|greetings|\bsup\b|"
+                            r"\byo\b|\bsalaam\b|marhaba|\bسلام\b")),
+    ("ack", re.compile(r"تمام|ماشي|حلو|كويس|جميل|ممتاز|اوكي|اوك|\bok\b|okay|\bnice\b|\bgreat\b|\bcool\b|\bgood\b|perfect|برافو|عظيم|طيب")),
+]
+_TALK_FILLER = set("""يا ايوه اه طب طيب يعني ده دي كده اوي جدا خالص بقي انت انتي انتو انتم ان شاء الله والله you there so well dear
+بيك بيكم ليك ليكم لك لكم كلكم جميعا فندم يافندم باشا استاذ استاذه the my friend bro صديقي كتير كثير very much a lot and و
+are is u r am i im بقى يارب ربنا بخير""".split())
+
+_TALK_ORDER = ["rude", "about", "thanks", "bye", "greeting+how", "how", "greeting", "ack", "laugh"]
+_TALK_TEXT = {
+    "rude": ("أنا آسف لو ما فهمتكش كويس. قولّي تحب تعرف إيه بالظبط (غرف، إطلالات، نظافة، خدمات، مطاعم) وأنا أساعدك.",
+             "I'm sorry if I did not get that right. Tell me what you would like to know (rooms, views, cleanliness, services, restaurants) and I will help."),
+    "about": ("أنا مساعد النزلاء، بساعدك تعرف عن الفروع والغرف والإطلالات والنظافة والخدمات والمطاعم. جرب تسأل مثلاً: أرخص غرفة في شرم.",
+              "I'm the guest assistant. I can help with branches, rooms, views, cleanliness, services and restaurants. Try: cheapest room in Sharm."),
+    "thanks": ("العفو! لو محتاج أي حاجة تانية أنا هنا.", "You're welcome! I'm here if you need anything else."),
+    "bye": ("مع السلامة! نتمنى نشوفك قريب.", "Goodbye! Hope to see you soon."),
+    "greeting+how": ("أهلاً بيك! الحمد لله تمام، شكراً لسؤالك. أقدر أساعدك في إيه عن الفنادق والغرف؟",
+                     "Hello! I'm doing well, thank you. How can I help you with our hotels and rooms today?"),
+    "how": ("الحمد لله تمام، شكراً لسؤالك! أقدر أساعدك في إيه النهاردة؟", "I'm doing well, thank you! How can I help you today?"),
+    "greeting": ("أهلاً بيك! تحب تعرف إيه عن الفنادق والغرف؟", "Hello! What would you like to know about our hotels and rooms?"),
+    "ack": ("تمام! لو عندك أي سؤال عن أي فرع أو غرفة أنا موجود.", "Great! Ask me anything about our branches or rooms."),
+    "laugh": ("😊 أقدر أساعدك في إيه؟", "😊 What can I help you with?"),
+}
+
+
+def talk_reply(cats, arabic: bool) -> str | None:
+    cats = set(cats or [])
+    if "greeting" in cats and "how" in cats:
+        cats.add("greeting+how")
+    for key in _TALK_ORDER:
+        if key in cats:
+            return _TALK_TEXT[key][0 if arabic else 1]
     return None
 
 
+def small_talk(message: str, arabic: bool) -> str | None:
+    """Greetings / how are you / thanks / bye / who are you, in ANY language, by meaning.
+
+    The message is small talk when every word of it is explained by chit-chat categories (leftover
+    words <= 1). Anything with a hotel word, a city, or a real question stays out ("hello what is the
+    capital of france" is NOT small talk). Never reads the chat history, so a greeting after a Sharm
+    conversation cannot bring Sharm back."""
+    raw = (message or "").strip()
+    if re.fullmatch(r"(ه{2,}|lol|haha+|[😂🙂😊😁😄\s]+)", raw.lower()):
+        return talk_reply({"laugh"}, arabic)
+    m = norm(raw).strip(" ؟?!.,،:;")
+    if not m or len(m.split()) > 8:
+        return None
+    sc = detect_scope(raw)
+    if STRONG_DOMAIN.search(m) or WEAK_DOMAIN.search(m) or sc["hotels"] or sc["cities"]:
+        return None
+    cats, rest = set(), m
+    for cat, rx in _TALK:
+        if rx.search(rest):
+            cats.add(cat)
+            rest = rx.sub(" ", rest)
+    left = [w for w in re.findall(r"\w+", rest) if w not in _TALK_FILLER]
+    if not cats or len(left) > 1:
+        return None
+    return talk_reply(cats, arabic)
+
+
+MODEL_TALK_TO_CAT = {"greeting": "greeting", "how_are_you": "how", "thanks": "thanks", "bye": "bye",
+                     "about_bot": "about", "chitchat": "ack"}
+
+_BRAND_WORDS = {"rixos", "ريكسوس", "sheikh", "الشيخ", "premium", "بريميوم", "suites", "villas", "سويتس", "فيلاز", "club", "كلوب"}
+
+
+def _alias_words(kind: str, value: str) -> set:
+    ws: set = set()
+    if kind == "hotel":
+        ws |= {norm(a) for a, n in HOTEL_ALIASES if n == value and " " not in a}
+        for txt in (value, HOTEL_AR.get(value, "")):
+            ws |= {w for w in re.findall(r"[a-z\u0600-\u06ff]{4,}", norm(txt)) if w not in _BRAND_WORDS}
+    else:
+        ws |= {a for a, cs in CITY_ALIASES if value in cs and " " not in a}
+        for txt in (value, CITY_AR.get(value, "")):
+            ws |= {w for w in re.findall(r"[a-z\u0600-\u06ff]{4,}", norm(txt)) if w not in _BRAND_WORDS}
+    return ws
+
+
+def _model_scope_plausible(m: str, kind: str, value: str) -> bool:
+    """The model may repair a badly spelled name, but it must still look like something the guest wrote."""
+    words = re.findall(r"[a-z\u0600-\u06ff]{3,}", m)
+    for a in _alias_words(kind, value):
+        for w in words:
+            if fuzzy_word_hit(w, a, max(2, int(0.6 * len(a)))):
+                return True
+    return False
+
+
+def adopt_model_scope(message: str, u: dict | None, arabic: bool) -> str:
+    """If the code found no hotel/city in the message but the model read one (a hard typo),
+    append its canonical name so every later layer works on the repaired question.
+    Never for overview questions or follow-ups, and only when it looks like what was typed."""
+    if not u:
+        return message
+    m = norm(message)
+    sc = detect_scope(message)
+    if sc["hotels"] or sc["cities"] or OVERVIEW_Q.search(m) or GLOBAL_CUE.search(m) or u.get("follow_up"):
+        return message
+    hotel, city = u.get("hotel"), u.get("city")
+    if hotel in HOTEL_AR and _model_scope_plausible(m, "hotel", hotel):
+        return f"{message} {HOTEL_AR[hotel] if arabic else hotel}"
+    if city in CITY_AR and _model_scope_plausible(m, "city", city):
+        return f"{message} {CITY_AR[city] if arabic else city}"
+    return message
 
 
 # ------------------------------------------- 5b) exact room / price answers
 # Rooms and prices come straight from the database (no model, no guessing).
-# The hotel / view / bed from the previous messages are remembered by reading
-# the recent chat, so a short "بكم" or "how much" keeps the same topic.
 SEA_VIEWS = {"Sea View", "Panoramic Sea View", "Beachfront", "Beach Side View"}
 GARDEN_VIEWS = {"Garden View", "Park View"}
 POOL_VIEWS = {"Pool View", "Lagoon View"}
@@ -357,7 +703,7 @@ VIEW_SHORT_AR = {
     "Pool View": "مسبح", "Lagoon View": "لاجون", "Resort View": "منتجع",
 }
 
-PURE_PRICE = re.compile(r"سعر|اسعار|بكام|بكم|تكلف|كام جنيه|price|prices|cost|how much|tariff")
+PURE_PRICE = re.compile(r"سعر|اسعار|بكام|بكم|تكلف|كام جنيه|كام في الليله|تعمل\s*كم|تعمل\s*كام|بتعمل\s*كام|بتعمل\s*كم|عامل\s*كام|عامل\s*كم|price|prices|cost|how much|tariff")
 BOOKING_WORDS = re.compile(
     r"احجز|حجز|book|reserve|reservation|availab|متاح|"
     r"(?<![\u0600-\u06ff])(?:ال)?(?:عرض|عروض|خصم)(?![\u0600-\u06ff])|offer|promo|discount|"
@@ -369,7 +715,7 @@ OTHER_TOPIC = re.compile(r"نظاف|نضاف|clean|خدمات|service|facilit|am
 def _view_filter(m: str):
     if re.search(r"بحر|\bsea\b|ocean|seaview|beachfront|شاطي", m):
         return SEA_VIEWS, "sea"
-    if re.search(r"حديقه|garden|\bpark\b", m):
+    if re.search(r"حديقه|جنينه|جنين|جاردن|بستان|garden|\bpark\b", m):
         return GARDEN_VIEWS, "garden"
     if re.search(r"(مسبح|pool|لاجون|lagoon).*(اطلاله|view|مطل)|(اطلاله|view|مطل).*(مسبح|pool|لاجون|lagoon)", m):
         return POOL_VIEWS, "pool"
@@ -384,15 +730,8 @@ def _bed_filter(m: str):
     return None
 
 
-def _scope_from_history(message: str, history) -> dict:
-    scope = detect_scope(message)
-    if scope["hotels"] or scope["cities"]:
-        return scope
-    for item in reversed(history or []):
-        sc = detect_scope(item.get("content") or "")
-        if sc["hotels"] or sc["cities"]:
-            return sc
-    return scope
+def _balcony_filter(m: str) -> bool:
+    return bool(re.search(r"بلكونه|بالكونه|بلكون|balcony|تراس|terrace", m))
 
 
 def _bed_text(bed: str, arabic: bool) -> str:
@@ -416,7 +755,7 @@ def _room_matches_bed(r, bed: str) -> bool:
     return low.strip() == "1 king bed"
 
 
-def structured_room_reply(message: str, history: list[dict] | None) -> str | None:
+def structured_room_reply(message: str, history: list[dict] | None, require_constraint: bool = False) -> str | None:
     from app.database.session import SessionLocal  # local import: keeps import-time light
 
     m = norm(message)
@@ -426,13 +765,16 @@ def structured_room_reply(message: str, history: list[dict] | None) -> str | Non
         return None
     view_set, view_key = _view_filter(m)
     bed = _bed_filter(m)
+    balcony = _balcony_filter(m)
     room_q = bool(ROOM_WORDS.search(m))
-    if not (price_q or ((view_set or bed) and room_q)):
+    if require_constraint and not (view_set or bed or balcony):
+        return None
+    if not (price_q or ((view_set or bed or balcony) and room_q)):
         return None
 
     # A short follow-up ("بكم", "how much") keeps the hotel, view and bed of the last messages.
     prev_customer = [x.get("content") or "" for x in (history or []) if x.get("sender_type") == "CUSTOMER"][-3:]
-    if price_q and not (view_set or bed) and len(m.split()) <= 5:
+    if price_q and not (view_set or bed) and len(m.split()) <= 5 and history_allowed(message):
         for old in reversed(prev_customer):
             om = norm(old)
             v, k = _view_filter(om)
@@ -448,18 +790,17 @@ def structured_room_reply(message: str, history: list[dict] | None) -> str | Non
         hotels = db.execute(
             select(HotelProperty).where(HotelProperty.is_active.is_(True)).order_by(HotelProperty.id)
         ).scalars().all()
-        if scope["hotels"]:
+        if scope.get("hotels"):
             hotels = [h for h in hotels if h.name in scope["hotels"]]
-        elif scope["cities"]:
+        elif scope.get("cities"):
             hotels = [h for h in hotels if h.city and h.city.name_en in scope["cities"]]
         else:
-            if price_q:
+            if price_q and not (view_set or bed or balcony):
                 names = "\n".join(f"- {HOTEL_AR.get(h.name, h.name) if arabic else h.name}" for h in hotels)
                 return (("تحبي تعرفي الأسعار في أنهي فرع؟\n" + names) if arabic
                         else ("Which hotel would you like prices for?\n" + names))
-        # specific room name asked? (English name or Arabic name inside the message)
-        q_tok = tokens(message)
         blocks, total = [], 0
+        wide = not (scope["hotels"] or scope["cities"])
         for h in hotels:
             rooms = [r for r in h.room_types if r.is_active]
             named = [r for r in rooms if norm(r.name) in m or (r.name_ar and norm(r.name_ar) in m)]
@@ -469,34 +810,43 @@ def structured_room_reply(message: str, history: list[dict] | None) -> str | Non
                 rooms = [r for r in rooms if (r.view_type or "") in view_set]
             if bed:
                 rooms = [r for r in rooms if _room_matches_bed(r, bed)]
+            if balcony:
+                rooms = [r for r in rooms if getattr(r, "has_balcony", False)]
             if not rooms:
                 continue
-            rooms.sort(key=lambda r: (r.base_price is None, r.base_price or 0))
+            rooms.sort(key=lambda r: (0 if (bed == "twin" and (r.bed_type or "").lower().strip() == "2 twin beds") else 1,
+                                     r.base_price is None, r.base_price or 0))
+            hidden = 0
+            if wide and len(rooms) > 3:  # all hotels are shown; a long list per hotel is cut, and SAID so
+                hidden = len(rooms) - 3
+                rooms = rooms[:3]
             title = HOTEL_AR.get(h.name, h.name) if arabic else h.name
             lines = [title]
             for i, r in enumerate(rooms[:8], 1):
                 name = r.name  # official English room name (machine-translated Arabic names read badly)
                 view = r.view_type or ""
+                bal_ar = "أيوه" if getattr(r, "has_balcony", False) else "لأ"
                 if arabic:
                     price = f"{r.base_price:,.0f} جنيه في الليلة" if r.base_price else "السعر غير متاح"
-                    lines.append(f"{i}) {name}\n   السرير: {_bed_text(r.bed_type, True)}\n   الإطلالة: {VIEW_SHORT_AR.get(view, view)}\n   السعر: {price}")
+                    lines.append(f"{i}) {name}\n   السرير: {_bed_text(r.bed_type, True)}\n   الإطلالة: {VIEW_SHORT_AR.get(view, view)}\n   بلكونة: {bal_ar}\n   السعر: {price}")
                 else:
                     price = f"{r.base_price:,.0f} EGP per night" if r.base_price else "price not available"
-                    lines.append(f"{i}) {name}\n   Bed: {_bed_text(r.bed_type, False)}\n   View: {view}\n   Price: {price}")
-            if len(rooms) > 8:
-                lines.append(f"و {len(rooms) - 8} غرف تانية مناسبة." if arabic else f"And {len(rooms) - 8} more matching rooms.")
+                    lines.append(f"{i}) {name}\n   Bed: {_bed_text(r.bed_type, False)}\n   View: {view}\n   Balcony: {'yes' if getattr(r, 'has_balcony', False) else 'no'}\n   Price: {price}")
+            more = hidden + max(len(rooms) - 8, 0)
+            if more:
+                lines.append(f"و {more} غرف تانية مناسبة في الفرع ده." if arabic else f"And {more} more matching rooms at this hotel.")
             blocks.append("\n".join(lines))
             total += len(rooms)
         if not blocks:
-            return ("مفيش غرف مسجلة بالمواصفات دي في الفرع ده. تحبي أدور لك بإطلالة أو سرير تاني؟" if arabic
-                    else "I could not find rooms with those details at this hotel. Would you like me to try another view or bed type?")
+            return ("مفيش غرف مسجلة بالمواصفات دي. تحبي أجربلك من غير البلكونة أو بإطلالة تانية؟" if arabic
+                    else "I could not find rooms with those details. Want me to try without the balcony, or with another view?")
         if arabic:
-            head = "دي الغرف المناسبة:" if (view_set or bed) else "دي الغرف وأسعارها:"
+            head = "دي الغرف المناسبة:" if (view_set or bed or balcony) else "دي الغرف وأسعارها:"
             foot = "الأسعار تقريبية للتجربة (مش رسمية) وممكن تتغير حسب الموسم والعروض."
             if len(blocks) > 1:
                 foot += "\nقوليلي أي فرع يهمك وأفصّل أكتر."
         else:
-            head = "These rooms match:" if (view_set or bed) else "Rooms and prices:"
+            head = "These rooms match:" if (view_set or bed or balcony) else "Rooms and prices:"
             foot = "Prices are indicative sample estimates, not official, and may change with season and offers."
             if len(blocks) > 1:
                 foot += "\nTell me which hotel you prefer and I will give more detail."
@@ -506,15 +856,14 @@ def structured_room_reply(message: str, history: list[dict] | None) -> str | Non
 
 
 # ------------------------------------- 5c) exact "room types" list answers
-# "What room types do you have?" is answered from the database only (no model),
-# so no room name is ever invented and none is missed.
 ROOM_LIST_Q = re.compile(
     r"(انواع|نوع|اشكال|تصنيف|فئات|فئه).*(غرف|اوض|جناح|اجنحه|سويت|فيل|بنجل)|"
     r"(غرف|اوض).*(انواع|نوع|اشكال)|"
     r"room types?|types? of (the )?(rooms?|accommodations?|suites?)|kinds? of rooms?|"
     r"what rooms|which rooms|list (of )?(the |all )?(rooms|suites)|rooms (do )?you have|rooms (are )?available|"
     r"(ايه|اي|ايش|ايه هي|اي هي) (هي )?(ال)?(غرف|اوض|اجنحه)|(الغرف|الاوض) (الي|اللي) (عندكم|موجوده|متاحه)|عندكم (غرف|اوض) ايه|"
-    r"show (me )?(all )?(the )?rooms|all rooms")
+    r"show (me )?(all )?(the )?rooms|all rooms|"
+    r"كام\s*(غرفه|غرف|اوضه|اوض|نوع|انواع)|how many (rooms|room types|types)")
 ACCOM_ORDER = ["ROOM", "SUITE", "VILLA", "BUNGALOW", "OTHER"]
 ACCOM_TITLE_AR = {"ROOM": "غرف", "SUITE": "أجنحة", "VILLA": "فيلات", "BUNGALOW": "بنجلوهات", "OTHER": "أنواع تانية"}
 ACCOM_TITLE_EN = {"ROOM": "Rooms", "SUITE": "Suites", "VILLA": "Villas", "BUNGALOW": "Bungalows", "OTHER": "Other"}
@@ -605,6 +954,322 @@ def room_types_reply_from_hotels(hotels, scope: dict, arabic: bool) -> str:
     return "\n".join(out)
 
 
+def _prev_customer_text(history) -> str:
+    for item in reversed(history or []):
+        if item.get("sender_type") == "CUSTOMER":
+            return item.get("content") or ""
+    return ""
+
+
+REFER = re.compile(r"مميزات|ميزات|تفاصيل|مواصفات|features|details|amenities|فيها ايه|ايه فيها|"
+                    r"سعرها|سعره|بكام|مساحتها|بتتسع|صور|نفس|اللي كنا|اللي قلت|عنها|عنه|عنهم|بتاعه|بتاعها|"
+                    r"how much is it|its price|price of it|what about it|its features|tell me more")
+
+
+def _room_detail_text(h, r, arabic: bool) -> str:
+    view = r.view_type or ""
+    ex = ROOM_EXTRA.get((h.name, r.name)) or {}
+    am = ex.get("amenities") or []
+    rating = ex.get("room_rating")
+    if arabic:
+        out = [f"{r.name} في {HOTEL_AR.get(h.name, h.name)}:"]
+        out.append(f"- السرير: {_bed_text(r.bed_type, True)}")
+        out.append(f"- الإطلالة: {VIEW_SHORT_AR.get(view, view)}")
+        if r.room_size_sqm:
+            out.append(f"- المساحة: {float(r.room_size_sqm):g} متر")
+        out.append(f"- بتتسع لـ {r.max_adults or 0} كبار و{r.max_children or 0} أطفال")
+        out.append(f"- بلكونة: {'أيوه' if getattr(r, 'has_balcony', False) else 'لأ'}")
+        if am:
+            out.append("- المميزات: " + "، ".join(_amen_names(am[:8], True)))
+        if rating:
+            out.append(f"- تقييم الغرفة: {rating}/10")
+        if r.base_price:
+            out.append(f"- السعر: {r.base_price:,.0f} جنيه في الليلة")
+        out.append("")
+        out.append("الأسعار تقريبية للتجربة (مش رسمية).")
+        return "\n".join(out)
+    out = [f"{r.name} at {h.name}:"]
+    out.append(f"- Bed: {_bed_text(r.bed_type, False)}")
+    out.append(f"- View: {view}")
+    if r.room_size_sqm:
+        out.append(f"- Size: {float(r.room_size_sqm):g} sqm")
+    out.append(f"- Sleeps {r.max_adults or 0} adults and {r.max_children or 0} children")
+    out.append(f"- Balcony: {'yes' if getattr(r, 'has_balcony', False) else 'no'}")
+    if am:
+        out.append("- Features: " + ", ".join(_amen_names(am[:8], False)))
+    if rating:
+        out.append(f"- Room rating: {rating}/10")
+    if r.base_price:
+        out.append(f"- Price: {r.base_price:,.0f} EGP per night")
+    out.append("")
+    out.append("Prices are indicative samples, not official.")
+    return "\n".join(out)
+
+
+def resolve_reference_reply(message: str, history) -> str | None:
+    """'ايه مميزاتها' / 'ايه مميزاتهم' -> the room(s) or hotel(s) of the last answer.
+
+    A plural follow-up covers EVERY item the last answer listed (no fixed [:3])."""
+    from app.database.session import SessionLocal
+
+    m = norm(message)
+    if len(m.split()) > 8 or not REFER.search(m):
+        return None
+    _own = detect_scope(message)
+    if _own["hotels"] or _own["cities"]:
+        return None  # "تفاصيل فرع شرم" names its own branch: it is not a reference to the last answer
+    said = [norm(x.get("content") or "") for x in (history or []) if x.get("sender_type") != "CUSTOMER"]
+    said = [t for t in reversed(said) if t][:3]
+    if not said:
+        return None
+    db = SessionLocal()
+    try:
+        hotels = db.execute(
+            select(HotelProperty).where(HotelProperty.is_active.is_(True)).order_by(HotelProperty.id)
+        ).scalars().all()
+        plural = bool(REF_PLURAL.search(m))
+        arabic = is_arabic(message)
+        for text in said:
+            hits = []
+            for h in hotels:
+                for r in h.room_types:
+                    if not r.is_active:
+                        continue
+                    nm = norm(r.name)
+                    pos = text.find(nm)
+                    if pos < 0:
+                        continue
+                    near_h, near_p = h, -1
+                    for hh in hotels:
+                        if not any(x.name == r.name and x.is_active for x in hh.room_types):
+                            continue
+                        for hn in (hh.name, HOTEL_AR.get(hh.name, hh.name)):
+                            hp = text.rfind(norm(hn), 0, pos)
+                            if hp > near_p:
+                                near_p, near_h = hp, hh
+                    hits.append((pos, -len(nm), r, near_h, nm))
+            # "Superior Room" inside "Premium Superior Room" is the same mention, not a second room
+            hits = [x for x in hits if not any(
+                y[4] != x[4] and x[4] in y[4] and y[0] <= x[0] and y[0] + len(y[4]) >= x[0] + len(x[4]) for y in hits)]
+            hits.sort(key=lambda x: (x[0], x[1]))
+            seen, picked = set(), []
+            for _, _, r, h, _ in hits:
+                if (h.name, r.name) in seen:
+                    continue
+                seen.add((h.name, r.name))
+                picked.append((r, h))
+            if picked:
+                if plural and len(picked) > 1:
+                    return "\n\n".join(_room_detail_text(h, r, arabic) for r, h in picked)
+                r0, h0 = picked[0]
+                return _room_detail_text(h0, r0, arabic)
+            named = [h for h in hotels if h.name in _hotels_in_message(text)]
+            if len(named) > 1 and plural:
+                return _branch_detail_from(named, arabic)
+            if named:
+                h0 = named[0]
+                rooms = [r for r in h0.room_types if r.is_active]
+                return room_types_reply_from_hotels([h0], {"hotels": {h0.name}, "cities": None}, arabic) if rooms else None
+        return None
+    finally:
+        db.close()
+
+
+def _strip_scope(text: str) -> str:
+    """Remove hotel and city names (exact OR misspelled) from a normalized sentence, so only its intent is left."""
+    t = text or ""
+    pairs = sorted(list(HOTEL_ALIASES) + list(CITY_ALIASES), key=lambda x: -len(x[0]))
+    for alias, _ in pairs:
+        t = re.sub(r"(?<![" + _LETTER + r"])(?:في|ف|ب|و|ال|وال|بال|فال|كال|لل|ل)?\s*" + re.escape(alias), " ", t)
+    words = [w for w in t.split() if not any(_word_hits(w))]
+    return re.sub(r"\s+", " ", " ".join(words)).strip()
+
+
+def _deterministic_answer(message: str, history) -> str | None:
+    for fn in (structured_cheapest_reply, best_clarify_reply, structured_compare_best_reply,
+               structured_services_clean_reply, structured_room_reply, structured_room_types_reply):
+        try:
+            r = fn(message, history)
+        except Exception:
+            logger.exception("deterministic_handler_failed %s", getattr(fn, "__name__", "?"))
+            r = None
+        if r:
+            return r
+    return None
+
+
+def followup_scope_reply(message: str, history) -> str | None:
+    """A short reply that only changes the branch ("طب في العلمين") keeps the previous question."""
+    m = norm(message)
+    if len(m.split()) > 7:
+        return None
+    if re.search(r"مميزات|تفاصيل|مواصفات|features|details|amenities", m):
+        return None
+    if OVERVIEW_Q.search(m):
+        return None
+    scope = detect_scope(message)
+    if not (scope.get("hotels") or scope.get("cities")):
+        return None
+    prev = _prev_customer_text(history)
+    if not prev:
+        return None
+    base = _strip_scope(norm(prev))
+    merged = (base + " " + m).strip()
+    if norm(merged) == m:
+        return None
+    return _deterministic_answer(merged, history)
+
+
+DETAILS_Q = re.compile(r"تفاصيل|details|tell me about|عرفني عن|قولي عن|قوليلي عن|احكيلي عن|معلومات عن|info about|information about")
+
+
+def explicit_details_reply(message: str, history) -> str | None:
+    """"قولي تفاصيل فرع شرم" / "tell me about Hurghada": the guest asked for details AND named the place.
+    A stray word like "غالي" in the same sentence does not turn it into a price question."""
+    m = norm(message)
+    if not DETAILS_Q.search(m):
+        return None
+    if (ROOM_ONLY.search(m) or PURE_PRICE.search(m) or BOOKING_WORDS.search(m) or COMPARE_Q.search(m)
+            or BEST_Q.search(m) or CLEAN_Q.search(m) or SERVICES_Q.search(m) or CHEAP_Q.search(m)):
+        return None
+    return branch_detail_reply(message, history)
+
+
+BARE_PRICE_Q = re.compile(r"^(?:و|طب|طيب)?\s*(?:بكام|بكم|كام|السعر|سعره|سعرها|سعر|الاسعار|اسعار|"
+                           r"price|cost|how much)\b")
+
+
+def _first_room_in_text(text: str, hotels):
+    """First room name mentioned in an answer, with the hotel its name points at."""
+    best = None
+    for h in hotels:
+        hpos = -1
+        for hn in (h.name, HOTEL_AR.get(h.name, h.name)):
+            p = text.find(norm(hn))
+            if p >= 0 and (hpos < 0 or p < hpos):
+                hpos = p
+        for r in h.room_types:
+            if not r.is_active:
+                continue
+            nm = norm(r.name)
+            pos = text.find(nm)
+            if pos < 0:
+                continue
+            dist = abs(hpos - pos) if hpos >= 0 else 10 ** 6
+            cand = (pos, dist, -len(nm), r, h)
+            if best is None or cand[:3] < best[:3]:
+                best = cand
+    return (best[3], best[4]) if best else (None, None)
+
+
+def bare_price_followup_reply(message: str, history) -> str | None:
+    """A bare "بكم" / "وبكام الليلة" / "how much" keeps the thread."""
+    m = norm(message).strip(" ?؟.!،")
+    toks = m.split()
+    if not toks or len(toks) > 4 or not BARE_PRICE_Q.match(m):
+        return None
+    if ROOM_ONLY.search(m) or BRANCH_WORDS.search(m) or OTHER_TOPIC.search(m):
+        return None
+    if re.search(r"احجز|حجز|book|reserve|availab|متاح|عرض|عروض|خصم|offer|promo|discount", m):
+        return None
+    scope_now = detect_scope(message)
+    if scope_now.get("hotels") or scope_now.get("cities"):
+        return None
+    arabic = is_arabic(message)
+    said = [norm(x.get("content") or "") for x in (history or []) if x.get("sender_type") != "CUSTOMER"]
+    said = [t for t in reversed(said) if t][:2]
+    prev = _prev_customer_text(history)
+
+    if said:
+        from app.database.session import SessionLocal
+
+        db = SessionLocal()
+        try:
+            hotels = db.execute(
+                select(HotelProperty).where(HotelProperty.is_active.is_(True)).order_by(HotelProperty.id)
+            ).scalars().all()
+            for text in said:
+                r, h = _first_room_in_text(text, hotels)
+                if r is not None and r.base_price:
+                    name_ar = HOTEL_AR.get(h.name, h.name)
+                    if arabic:
+                        return (f"{r.name} في {name_ar}: {r.base_price:,.0f} جنيه في الليلة\n\n"
+                                "الأسعار تقريبية للتجربة (مش رسمية).")
+                    return (f"{r.name} at {h.name}: {r.base_price:,.0f} EGP per night\n\n"
+                            "Prices are indicative samples, not official.")
+        finally:
+            db.close()
+
+    if prev:
+        pscope = detect_scope(prev)
+        if pscope.get("hotels") or pscope.get("cities"):
+            ans = _deterministic_answer((norm(prev).strip() + " " + m).strip(), history)
+            if ans:
+                return ans
+    return None
+
+
+# ------------------- branch overview: "فروعكم فين" / "كام فرع" / "where are your hotels" (never uses the history)
+BRANCH_COUNT_Q = re.compile(r"(كام|عدد|how many)\s*(فرع|فروع|فندق|فنادق|branch|branches|hotel|hotels)|"
+                             r"(فرع|فروع|فنادق|branches|hotels).*(كام|عدد|how many)|"
+                             r"اسماء (الفنادق|الفروع)|قائمه (الفنادق|الفروع)|list of (hotels|branches)|hotel names")
+
+
+def _count_ar(n: int, kind: str) -> str:
+    one, two, many = {"فرع": ("فرع واحد", "فرعين", "فروع"), "مدينة": ("مدينة واحدة", "مدينتين", "مدن")}[kind]
+    return one if n == 1 else (two if n == 2 else f"{n} {many}")
+
+
+def branches_text(hotels, arabic: bool, scope: dict | None = None) -> str:
+    """Every branch (of the named city/hotel, else ALL) grouped by city. Always from the database."""
+    hotels = list(hotels)
+    scope = scope or {}
+    sel = _select_hotels(hotels, scope) if (scope.get("hotels") or scope.get("cities")) else hotels
+    if not sel:
+        sel = hotels
+    groups: dict = {}
+    for h in sel:
+        c_en = h.city.name_en if h.city else ""
+        c_ar = CITY_AR.get(c_en) or (h.city.name if h.city else "")
+        groups.setdefault((c_en, c_ar), []).append(h)
+    n, k = len(sel), len(groups)
+    if arabic:
+        head = f"عندنا {_count_ar(n, 'فرع')} في {_count_ar(k, 'مدينة')}:"
+    else:
+        head = f"We have {n} hotel{'s' if n != 1 else ''} in {k} cit{'ies' if k != 1 else 'y'}:"
+    out = [head]
+    for (c_en, c_ar), hs in groups.items():
+        out.append("")
+        out.append((c_ar or c_en) + ":" if arabic else (c_en or c_ar) + ":")
+        out.extend("- " + (HOTEL_AR.get(h.name, h.name) if arabic else h.name) for h in hs)
+    out.append("")
+    out.append("تحب تعرف تفاصيل فرع معين؟" if arabic else "Want details about a specific hotel?")
+    return "\n".join(out)
+
+
+def structured_branch_count_reply(message: str, history: list[dict] | None) -> str | None:
+    from app.database.session import SessionLocal
+
+    m = norm(message)
+    if not (OVERVIEW_Q.search(m) or BRANCH_COUNT_Q.search(m)) or ROOM_ONLY.search(m):
+        return None
+    if (PURE_PRICE.search(m) or BOOKING_WORDS.search(m) or BEST_Q.search(m) or COMPARE_Q.search(m)
+            or CHEAP_Q.search(m) or PRICEY_Q.search(m) or CLEAN_Q.search(m)):
+        return None
+    arabic = is_arabic(message)
+    scope = detect_scope(message)  # only a city/hotel typed in THIS message narrows it; the history never does
+    db = SessionLocal()
+    try:
+        hotels = db.execute(
+            select(HotelProperty).where(HotelProperty.is_active.is_(True)).order_by(HotelProperty.id)
+        ).scalars().all()
+        if not hotels:
+            return None
+        return branches_text(hotels, arabic, scope)
+    finally:
+        db.close()
+
+
 def structured_room_types_reply(message: str, history: list[dict] | None) -> str | None:
     from app.database.session import SessionLocal
 
@@ -628,8 +1293,6 @@ def structured_room_types_reply(message: str, history: list[dict] | None) -> str
 
 
 # ------------------------- 5d) exact branch comparison / best branch answers
-# "What is the difference", "compare the branches" and "which branch is best" are
-# answered from the database only (cleanliness score, services, views, size, price).
 COMPARE_Q = re.compile(r"الفرق|فرق|فروقات|قارن|مقارن|يختلف|اختلاف|compare|comparison|difference|differ|\bvs\b|versus")
 BEST_Q = re.compile(r"احسن|افضل|انسب|انظف|ارشح|رشحلي|ترشح|best|top\b|recommend|cleanest|nicest|better")
 BRANCH_WORDS = re.compile(r"فرع|فروع|فندق|فنادق|منتجع|ريزورت|مكان|hotel|hotels|branch|branches|resort|property|properties|place")
@@ -758,11 +1421,46 @@ def branch_comparison_from_hotels(hotels, scope: dict, arabic: bool) -> str:
     return "\n".join(out)
 
 
+def _branch_detail_from(sel, arabic: bool) -> str:
+    ms = [_hotel_metrics(h) for h in sel]
+    out = []
+    for x in ms:
+        city = x["city_ar"] if arabic else x["city_en"]
+        out.append(f"{_ar_name(x['hotel']) if arabic else x['name']} ({city})")
+        out.extend("- " + l for l in _metric_lines(x, arabic, len(ms) <= 3))
+        out.append("")
+    out.append(SAMPLE_NOTE_AR if arabic else SAMPLE_NOTE_EN)
+    return "\n".join(out).strip()
+
+
+def branch_detail_reply(message: str, history) -> str | None:
+    """"ايه اللي عندكم في الغردقة" / "قوليلي عن مجاويش": details of the named branch or city."""
+    from app.database.session import SessionLocal
+
+    scope = detect_scope(message)
+    if not (scope.get("hotels") or scope.get("cities")):
+        return None
+    arabic = is_arabic(message)
+    db = SessionLocal()
+    try:
+        hotels = db.execute(
+            select(HotelProperty).where(HotelProperty.is_active.is_(True)).order_by(HotelProperty.id)
+        ).scalars().all()
+        sel = _select_hotels(hotels, scope)
+        if not sel:
+            return None
+        return _branch_detail_from(sel, arabic)
+    finally:
+        db.close()
+
+
 def best_branch_from_hotels(hotels, scope: dict, arabic: bool, cleanliness_only: bool = False) -> str:
     sel = _select_hotels(hotels, scope)
     if not sel:
         sel = list(hotels)
     ms = [_hotel_metrics(h) for h in sel]
+    if cleanliness_only:  # a hotel with no recorded score is not ranked as if it had 0
+        ms = [x for x in ms if x["clean"] is not None] or ms
     max_sv = max((x["n_services"] for x in ms), default=0) or 1
     for x in ms:
         c = (x["clean"] or 0) / 10
@@ -786,7 +1484,7 @@ def best_branch_from_hotels(hotels, scope: dict, arabic: bool, cleanliness_only:
             else:
                 out.append(f"{i}) {nm(x)}\n   النظافة {cl}، بحر في {x['sea']} من {x['rooms']} نوع، {x['n_services']} خدمة")
         else:
-            cl = f"{x['clean']:g}/10" if x["clean"] is not None else "n/a"
+            cl = f"{x['clean']:g}/10" if x["clean"] is not None else "not recorded"
             if cleanliness_only:
                 out.append(f"{i}) {nm(x)}: cleanliness {cl}")
             else:
@@ -855,16 +1553,13 @@ def structured_compare_best_reply(message: str, history: list[dict] | None) -> s
     for alias, name in HOTEL_ALIASES:
         if alias in m:
             named.add(name)
-    cities_found: set = set()
-    for alias, cs in CITY_ALIASES:
-        if re.search(r"(?<![a-z\u0600-\u06ff])(?:ال|وال|بال|لل|ل|ب|و)?" + re.escape(alias), m):
-            cities_found |= set(cs)
+    cities_found = _cities_in_message(m)
     if is_cmp and (named or cities_found):
         scope = {"hotels": None, "cities": cities_found, "extra_hotels": named}
     elif is_cmp and BRANCH_PLURAL.search(m):
         scope = direct
     else:
-        scope = _scope_from_history(message, history)
+        scope = _scope_from_history(message, history)  # a complete "best hotel" question gets no old scope
     db = SessionLocal()
     try:
         hotels = db.execute(
@@ -880,7 +1575,7 @@ def structured_compare_best_reply(message: str, history: list[dict] | None) -> s
                 if len(found) >= 2:
                     asked_by_hotel.append((h, found))
             if len(asked_by_hotel) == 1:
-                return room_comparison_from_rooms(asked_by_hotel[0][1][:6], arabic)
+                return room_comparison_from_rooms(asked_by_hotel[0][1][:8], arabic)
             if len(asked_by_hotel) > 1:
                 lst = "\n".join("- " + (_ar_name(h) if arabic else h.name) for h, _ in asked_by_hotel)
                 return (("الغرف دي موجودة في أكتر من فرع. تحبي أقارنهم في أنهي فرع؟\n" + lst) if arabic
@@ -911,8 +1606,9 @@ def structured_compare_best_reply(message: str, history: list[dict] | None) -> s
 # ----------------------- 5e) exact services / cleanliness answers (no model)
 SERVICES_Q = re.compile(r"خدمات|مرافق|services|facilities|facility|amenit|ايه المتوفر|متوفر عندكم|what do you offer")
 FACILITY_ASK = [
-    (r"سبا|\bspa\b", "SPA"), (r"جيم|نادي رياضي|\bgym\b|fitness", "GYM"),
-    (r"مسبح|\bpools?\b|swimming", "SWIMMING_POOL"), (r"شاطي|\bbeach\b", "PRIVATE_BEACH"),
+    (r"(حمام|مسبح|pool).{0,12}(اطفال|kids|children)|(اطفال|kids|children).{0,12}(حمام|مسبح|pool)", "KIDS_POOL"),
+    (r"(?<![\u0600-\u06ff])(?:ال)?سبا(?![\u0600-\u06ff])|\bspa\b", "SPA"), (r"جيم|نادي رياضي|\bgym\b|fitness", "GYM"),
+    (r"مسبح|حمام سباحه|\bpools?\b|swimming", "SWIMMING_POOL"), (r"شاطي|\bbeach\b", "PRIVATE_BEACH"),
     (r"نادي اطفال|كيدز|kids club|اطفال", "KIDS_CLUB"), (r"واي فاي|وايفاي|wifi|wi-fi|internet|انترنت", "WIFI_HOTEL"),
     (r"مطار|airport", "AIRPORT_TRANSFER"), (r"جراج|ركن|باركينج|parking", "PARKING"),
     (r"رياضات مائيه|water ?sports|غطس|diving", "WATER_SPORTS"),
@@ -1068,7 +1764,7 @@ def exact_fallback_reply(message: str, history: list[dict] | None) -> str | None
         db.close()
 
 
-# ---------------- الأرخص (ضيفي الدالة دي في app/services/rag_service.py)
+# ---------------- الأرخص / الأغلى
 CHEAP_Q = re.compile(
     r"ارخص|اقل سعر|اقل ثمن|اقل تكلف|اقل ميزاني|الاقل سعر|اوفر|بسعر قليل|سعر قليل|رخيص|بلاش|اقل حاج|"
     r"cheap|lowest|least expensive|minimum|budget|affordable|economical")
@@ -1077,56 +1773,237 @@ PRICEY_Q = re.compile(
     r"most expensive|priciest|highest|expensive|top price|premium price")
 
 
-def structured_cheapest_reply(message: str, history: list[dict] | None) -> str | None:
-    m = norm(message)
-    pricey = bool(PRICEY_Q.search(m))
-    if not (pricey or CHEAP_Q.search(m)) or BOOKING_WORDS.search(m):
-        return None
-    return extreme_price_reply(message, pricey)
-
-
-async def llm_price_intent(message: str, history: list[dict] | None) -> str | None:
-    """The model only UNDERSTANDS the question: returns 'min', 'max' or None. It never writes the answer."""
-    import asyncio
-    prompt = (
-        "Classify the customer's hotel message. Reply with ONE word only.\n"
-        "min = asks for the cheapest / lowest price / best value / least costly room (any wording or dialect)\n"
-        "max = asks for the most expensive / highest price / most luxurious room\n"
-        "none = anything else\n\n"
-        f"Message: {message}\nAnswer:"
-    )
-    try:
-        out = await asyncio.wait_for(
-            generate_response(prompt, system_message="You are a strict classifier. Output exactly one word: min, max or none."),
-            timeout=10,
-        )
-    except Exception:
-        logger.warning("price_intent_failed")
-        return None
-    w = (out or "").strip().lower()
-    w = re.sub(r"[^a-z]", " ", w).split()
-    w = w[0] if w else ""
-    return w if w in ("min", "max") else None
-
-
-def extreme_price_reply(message: str, pricey: bool) -> str | None:
+def _top_branch_name(crit: str):
     from app.database.session import SessionLocal
 
-    m = norm(message)
-    pick = max if pricey else min
-    arabic = is_arabic(message)
-    view_set, _ = _view_filter(m)
-    bed = _bed_filter(m)
-    scope = detect_scope(message)  # الأرخص بيعتمد على الرسالة نفسها، مش على الكلام القديم
     db = SessionLocal()
     try:
         hotels = db.execute(
             select(HotelProperty).where(HotelProperty.is_active.is_(True)).order_by(HotelProperty.id)
         ).scalars().all()
-        if scope["hotels"]:
-            hotels = [h for h in hotels if h.name in scope["hotels"]]
-        elif scope["cities"]:
-            hotels = [h for h in hotels if h.city and h.city.name_en in scope["cities"]]
+        rows = _branch_scores(crit, hotels, True)
+        return rows[0][1].name if rows else None
+    finally:
+        db.close()
+
+
+OR_CUE = re.compile(r"ولا\b|\bاو\b|\bor\b|\bvs\b|\bversus\b")
+
+
+def _place_groups(m: str) -> set:
+    """Distinct places (hotels or city groups) named in a normalised message."""
+    groups = set()
+    for alias, cs in CITY_ALIASES:
+        if _city_rx(alias).search(m):
+            groups.add(frozenset(cs))
+    for w in re.findall(r"[a-z\u0600-\u06ff]{3,}", m):
+        h, c = _word_hits(w)
+        groups |= {("h", n) for n in h}
+        if c:
+            groups.add(frozenset(c))
+    groups |= {("h", n) for n in _hotels_in_message(m)}
+    sets = [g for g in groups if isinstance(g, frozenset)]
+    return {g for g in groups if not (isinstance(g, frozenset) and any(g < o for o in sets))}
+
+
+def structured_cheapest_reply(message: str, history: list[dict] | None) -> str | None:
+    m = norm(message)
+    pricey = bool(PRICEY_Q.search(m))
+    if not (pricey or CHEAP_Q.search(m)) or BOOKING_WORDS.search(m):
+        return None
+    if OR_CUE.search(m) and len(_place_groups(m)) >= 2:  # "المنتزه اغلى ولا الغردقة": only the places named
+        named = set(detect_scope(message)["hotels"] or set())
+        view_set, _ = _view_filter(m)
+        return extreme_price_from({"hotels": None, "cities": _cities_in_message(m), "extra_hotels": named},
+                                  view_set, _bed_filter(m), pricey, is_arabic(message))
+    # "ارخص غرفة في افضل فرع من حيث المساحة" = اول اختار الفرع بالمعيار، وبعدين الاغلى/الارخص جواه
+    crit_nb = next((k for k, rx in CRIT if k != "price" and rx.search(m)), None)  # "ارخص" كلمة سعر مش معيار
+    if BEST_ROOM_Q.search(m) and re.search(r"فرع|فروع|فندق|branch|hotel", m) and crit_nb:
+        top = _top_branch_name(crit_nb)
+        if top:
+            view_set, _ = _view_filter(m)
+            return extreme_price_from({"hotels": {top}, "cities": None}, view_set, _bed_filter(m), pricey, is_arabic(message))
+    # "ارخص غرفة فيهم / في الفروع دي" = كل الفروع اللي اتذكرت في آخر رد (كلها، مش أول 3)
+    own = detect_scope(message)
+    if not (own["hotels"] or own["cities"]) and REF_CUE.search(m):
+        sc = _scope_from_history(message, history)
+        if sc["hotels"] or sc["cities"]:
+            view_set, _ = _view_filter(m)
+            return extreme_price_from(sc, view_set, _bed_filter(m), pricey, is_arabic(message))
+    return extreme_price_reply(message, pricey)
+
+
+UNDERSTAND_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "intent": {"type": "string", "enum": ["small_talk", "off_topic", "cheapest", "priciest", "best", "compare",
+                                              "list_rooms", "room_details", "branch_details", "count_branches", "other"]},
+        "talk": {"type": "string", "enum": ["greeting", "how_are_you", "thanks", "bye", "about_bot", "chitchat", "none"]},
+        "follow_up": {"type": "boolean"},
+        "target": {"type": "string", "enum": ["room", "branch", "none"]},
+        "criterion": {"type": "string", "enum": ["cleanliness", "amenities", "price", "view", "size",
+                                                 "family", "luxury", "none"]},
+        "city": {"type": "string", "enum": ["none"] + list(CITY_AR)},
+        "hotel": {"type": "string", "enum": ["none"] + list(HOTEL_AR)},
+        "room": {"type": "string"},
+        "view": {"type": "string", "enum": ["sea", "garden", "pool", "none"]},
+        "bed": {"type": "string", "enum": ["king", "twin", "none"]},
+        "balcony": {"type": "string", "enum": ["yes", "no", "any"]},
+    },
+    "required": ["intent", "talk", "follow_up", "target", "criterion", "city", "hotel", "room", "view", "bed", "balcony"],
+}
+CRIT_FROM_MODEL = {"cleanliness": "clean", "amenities": "amen", "price": "price", "view": "view",
+                   "size": "size", "family": "family", "luxury": "luxury"}
+
+
+_UNDERSTAND_CACHE: dict = {}
+
+
+async def llm_understand(message: str, history: list[dict] | None) -> dict | None:
+    key = (message, len(history or []))
+    if key in _UNDERSTAND_CACHE:
+        return _UNDERSTAND_CACHE[key]
+    res = await _llm_understand_raw(message, history)
+    if res is not None:
+        if len(_UNDERSTAND_CACHE) > 200:
+            _UNDERSTAND_CACHE.clear()
+        _UNDERSTAND_CACHE[key] = res
+    return res
+
+
+async def _llm_understand_raw(message: str, history: list[dict] | None) -> dict | None:
+    """The model only UNDERSTANDS the question (any wording or dialect). It never writes the answer."""
+    import asyncio
+    recent = "\n".join(f"{x.get('sender_type')}: {x.get('content')}" for x in (history or [])[-2:])
+    prompt = (
+        "A hotel guest wrote a message to a hotel-group assistant. The guest writes Egyptian Arabic, formal Arabic or English, "
+        "often with spelling mistakes and glued letters. Read it and output JSON saying what they want.\n"
+        "intent: small_talk (greeting, how are you, thanks, bye, chit-chat), "
+        "off_topic (nothing to do with hotels, rooms, prices, services or bookings: capitals, jokes, recipes, sport, news...), "
+        "cheapest (lowest price), priciest (highest price), best (which one is best or recommended), "
+        "compare (the difference between rooms or between branches), list_rooms (what room types exist), "
+        "room_details (features of a room), branch_details (what a branch has: rooms, views, prices, services), "
+        "count_branches (how many branches, OR where the branches are, OR list all branches), "
+        "other (about hotels but none of the above).\n"
+        "talk: only for small_talk: greeting, how_are_you, thanks, bye, about_bot, chitchat. Otherwise none.\n"
+        "follow_up: true ONLY if the message points back at the previous answer (them, those, it, same, 'and in X?', "
+        "'ايه مميزاتهم'). A complete question on its own is false.\n"
+        "target: room, branch or none.\n"
+        "criterion: for best, what it is measured by, else none.\n"
+        f"hotel: the branch the guest wrote IN THIS MESSAGE, even misspelled or with extra letters, exactly one of: none, {', '.join(HOTEL_AR)}.\n"
+        f"city: the city the guest wrote IN THIS MESSAGE, even misspelled or with extra letters "
+        f"(for example فاالغردقة, الغرقدة, hurgada all mean Hurghada), exactly one of: none, {', '.join(CITY_AR)}.\n"
+        "If the message names no branch or city, hotel and city MUST be none. Never copy them from the recent chat.\n"
+        "room: the room name they mean if they named one, else an empty string.\n"
+        "view: sea, garden, pool or none. bed: king, twin or none. balcony: yes, no or any.\n"
+        "Use the recent chat only to decide follow_up and what the guest refers to.\n\n"
+        f"Recent chat:\n{recent}\n\nGuest message: {message}"
+    )
+    try:
+        out = await asyncio.wait_for(
+            generate_response(prompt, system_message="You classify hotel questions. Output JSON only.",
+                              response_format=UNDERSTAND_SCHEMA),
+            timeout=12,
+        )
+        data = json.loads(out)
+    except Exception:
+        logger.warning("understand_failed")
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def answer_from_understanding(u: dict, message: str, history=None) -> str | None:
+    """The model decided WHAT is being asked; the database decides the answer.
+
+    Numbers, names and prices always come from the database, never from the model,
+    so a wrong reading can only pick the wrong answer, never invent a price."""
+    from app.database.session import SessionLocal
+
+    arabic = is_arabic(message)
+    m = norm(message)
+    own = detect_scope(message)
+    if own["hotels"] or own["cities"]:
+        scope = own
+    elif history_allowed(message):  # a real follow-up: every hotel/city the last answer talked about
+        scope = _scope_from_history(message, history)
+    else:
+        scope = {"hotels": None, "cities": None}
+    has_scope = bool(scope["hotels"] or scope["cities"])
+    view_set = {"sea": SEA_VIEWS, "garden": GARDEN_VIEWS, "pool": POOL_VIEWS}.get(u.get("view") or "none")
+    bed = u.get("bed") if u.get("bed") in ("king", "twin") else None
+    intent = u.get("intent")
+
+    if intent in ("cheapest", "priciest"):
+        return extreme_price_from(scope, view_set, bed, intent == "priciest", arabic)
+    if intent in (None, "other", "small_talk", "off_topic"):
+        return None
+    if intent in ("branch_details", "room_details") and not has_scope:
+        return None
+
+    db = SessionLocal()
+    try:
+        hotels = db.execute(
+            select(HotelProperty).where(HotelProperty.is_active.is_(True)).order_by(HotelProperty.id)
+        ).scalars().all()
+        sel = _select_hotels(hotels, scope)
+        if not sel:
+            return None
+
+        if intent == "count_branches":
+            return branches_text(hotels, arabic, own)  # only a city typed in this message narrows the list
+
+        if intent == "list_rooms":
+            return room_types_reply_from_hotels(hotels, scope, arabic)
+
+        if intent == "room_details":
+            rname = norm(u.get("room") or "")
+            if rname:
+                for hh in sel:
+                    for r in hh.room_types:
+                        if r.is_active and norm(r.name) == rname:
+                            return _room_detail_text(hh, r, arabic)
+                for hh in sel:
+                    for r in hh.room_types:
+                        if r.is_active and (rname in norm(r.name) or norm(r.name) in rname):
+                            return _room_detail_text(hh, r, arabic)
+            return _branch_detail_from(sel, arabic)
+
+        if intent == "branch_details":
+            return _branch_detail_from(sel, arabic)
+
+        if intent == "best":
+            kind = "branch" if u.get("target") == "branch" else "room"
+            crit = CRIT_FROM_MODEL.get(u.get("criterion"))
+            return best_clarify_reply(message, history, force=(kind, crit))
+
+        if intent == "compare":
+            if u.get("target") == "room":
+                return None
+            return branch_comparison_from_hotels(hotels, scope, arabic)
+        return None
+    finally:
+        db.close()
+
+
+def extreme_price_reply(message: str, pricey: bool) -> str | None:
+    m = norm(message)
+    view_set, _ = _view_filter(m)
+    return extreme_price_from(detect_scope(message), view_set, _bed_filter(m), pricey, is_arabic(message))
+
+
+def extreme_price_from(scope, view_set, bed, pricey: bool, arabic: bool) -> str | None:
+    """Cheapest / priciest room per branch, from explicit inputs (used by the model layer)."""
+    from app.database.session import SessionLocal
+
+    pick = max if pricey else min
+    scope = scope or {}
+    db = SessionLocal()
+    try:
+        hotels = db.execute(
+            select(HotelProperty).where(HotelProperty.is_active.is_(True)).order_by(HotelProperty.id)
+        ).scalars().all()
+        if scope.get("hotels") or scope.get("cities") or "extra_hotels" in scope:
+            hotels = _select_hotels(hotels, scope)
         best_per_hotel = []
         for h in hotels:
             rooms = [r for r in h.room_types if r.is_active and r.base_price]
@@ -1140,11 +2017,29 @@ def extreme_price_reply(message: str, pricey: bool) -> str | None:
             return ("مفيش غرف مسجلة بالمواصفات دي." if arabic else "I could not find matching rooms.")
         best_per_hotel.sort(key=lambda x: x[0].base_price, reverse=pricey)
         r0, h0 = best_per_hotel[0]
+
         def line(r, h):
             title = HOTEL_AR.get(h.name, h.name) if arabic else h.name
             if arabic:
                 return f"{title}: {r.name} ({_bed_text(r.bed_type, True)}، {VIEW_SHORT_AR.get(r.view_type or '', r.view_type or '')}) بسعر {r.base_price:,.0f} جنيه في الليلة"
             return f"{title}: {r.name} ({_bed_text(r.bed_type, False)}, {r.view_type or ''}) at {r.base_price:,.0f} EGP per night"
+
+        # A city with more than one branch (شرم، العلمين) answers branch by branch,
+        # the same way a single-branch city (اسكندرية، الغردقة) answers in one line.
+        if (scope.get("cities") and len(scope["cities"]) <= 2 and not scope.get("hotels")
+                and not scope.get("extra_hotels") and len(best_per_hotel) > 1):
+            city_en = next((h.city.name_en for _, h in best_per_hotel if h.city and h.city.name_en), "")
+            city_ar = CITY_AR.get(city_en) or next(
+                (h.city.name for _, h in best_per_hotel if h.city and h.city.name), city_en)
+            if arabic:
+                head = (f"أغلى غرفة في كل فرع في {city_ar}:" if pricey
+                        else f"أرخص غرفة في كل فرع في {city_ar}:")
+            else:
+                head = (f"Most expensive room in each hotel in {city_en}:" if pricey
+                        else f"Cheapest room in each hotel in {city_en}:")
+            return head + "\n\n" + "\n".join(line(r, h) for r, h in best_per_hotel) + \
+                ("\n\nالأسعار تقريبية للتجربة (مش رسمية)." if arabic else "\n\nPrices are indicative samples, not official.")
+
         if arabic:
             out = ("أغلى غرفة عندنا:\n" if pricey else "أرخص غرفة عندنا:\n") + line(r0, h0)
             if len(best_per_hotel) > 1:
@@ -1162,7 +2057,7 @@ def extreme_price_reply(message: str, pricey: bool) -> str | None:
 
 # ---------------------------------------------- "best room / best branch": ask the criterion first
 try:
-    from app.database.hotel_extra_data import AMENITY_AR, AMENITY_EN, HOTEL_EXTRA, ROOM_EXTRA
+    from app.database.hotel_data import AMENITY_AR, AMENITY_EN, HOTEL_EXTRA, ROOM_EXTRA
 except Exception:  # the extra data file is optional
     AMENITY_AR, AMENITY_EN, HOTEL_EXTRA, ROOM_EXTRA = {}, {}, {}, {}
 
@@ -1174,7 +2069,7 @@ CRIT = [
     ("price", re.compile(r"سعر|اسعار|رخيص|ارخص|ميزاني|قيمه|value|price|cheap|budget")),
     ("view", re.compile(r"اطلاله|view|بحر|sea")),
     ("size", re.compile(r"مساح|كبير|واسع|size|big|spacious|large")),
-    ("family", re.compile(r"عائل|اطفال|عيله|family|kids|children")),
+    ("family", re.compile(r"عائل|اطفال|عيله|famil|kids|children")),
     ("luxury", re.compile(r"فخام|فخم|luxur|vip|رفاهي")),
 ]
 CLARIFY_AR = "تحبي الأفضل من حيث إيه؟ النضافة، الإمكانيات والخدمات، السعر، الإطلالة، المساحة، ولا مناسبة للعائلات؟"
@@ -1186,6 +2081,7 @@ CRIT_NAME_EN = {"clean": "cleanliness", "amen": "amenities", "price": "price", "
                 "size": "size", "family": "family-friendliness", "luxury": "luxury"}
 BR_KEY = {"clean": "cleanliness", "amen": "facilities", "price": "value", "view": "location",
           "size": "facilities", "family": "family", "luxury": "service"}
+SHOW_ALL_Q = re.compile(r"كلهم|كلها|الترتيب كله|ترتيب|\ball\b|\branking\b|\brank\b|full list")
 
 
 def _criterion(m: str):
@@ -1195,12 +2091,80 @@ def _criterion(m: str):
     return None
 
 
+def _criteria(m: str) -> list:
+    """ALL criteria named in the message ("من حيث الإطلالة والمساحة" -> ["view", "size"])."""
+    return [key for key, rx in CRIT if rx.search(m)]
+
+
 def _amen_names(codes, arabic):
     d = AMENITY_AR if arabic else AMENITY_EN
     return [d.get(c, c) for c in codes]
 
 
-def best_clarify_reply(message: str, history: list[dict] | None) -> str | None:
+def _branch_scores(crit: str, hotels, arabic: bool):
+    """[(score, hotel, text)] best first. Every score comes from the real data of that criterion;
+    a hotel with no data for the criterion is left out (never shown as None or 0)."""
+    out = []
+    for h in hotels:
+        rooms = [r for r in h.room_types if r.is_active]
+        ex = (HOTEL_EXTRA.get(h.name) or {}).get("ratings", {})
+        if crit == "clean":
+            v = ex.get("cleanliness")
+            if v is None:
+                v = _hotel_metrics(h)["clean"]
+            if v is None:
+                continue
+            t = (f"نضافة {float(v):g}/10" if arabic else f"cleanliness {float(v):g}/10")
+        elif crit == "amen":
+            v = ex.get("facilities")
+            n = _hotel_metrics(h)["n_services"]
+            if v is None and not n:
+                continue
+            v = float(v) if v is not None else 0.0
+            if v:
+                t = (f"تقييم الإمكانيات {v:g}/10، {n} خدمة" if arabic else f"facilities {v:g}/10, {n} services")
+            else:
+                t = (f"{n} خدمة" if arabic else f"{n} services")
+                v = n / 100.0
+        elif crit == "price":
+            ps = [float(r.base_price) for r in rooms if r.base_price]
+            if not ps:
+                continue
+            v = -min(ps)
+            t = (f"الأسعار تبدأ من {min(ps):,.0f} جنيه" if arabic else f"prices start at {min(ps):,.0f} EGP")
+        elif crit == "view":
+            sea = [r for r in rooms if (r.view_type or "") in SEA_VIEWS]
+            if not rooms:
+                continue
+            v = (len(sea), len(sea) / max(len(rooms), 1))  # 0 sea-view rooms is real data: ranked last, not hidden
+            t = (f"{len(sea)} غرفة بإطلالة بحرية من {len(rooms)}" if arabic else f"{len(sea)} sea-view rooms of {len(rooms)}")
+        elif crit == "size":
+            ar = [float(r.room_size_sqm) for r in rooms if r.room_size_sqm]
+            if not ar:
+                continue
+            v = sum(ar) / len(ar)
+            t = (f"متوسط مساحة الغرف {v:.0f} م²، أكبر غرفة {max(ar):g} م²" if arabic
+                 else f"average room size {v:.0f} sqm, largest {max(ar):g} sqm")
+        elif crit == "family":
+            fam = [r for r in rooms if (r.max_adults or 0) + (r.max_children or 0) >= 4]
+            v = (len(fam), max([(r.max_adults or 0) + (r.max_children or 0) for r in rooms] or [0]))
+            if not rooms:
+                continue
+            t = (f"{len(fam)} أنواع غرف بتتسع لـ 4 أشخاص أو أكتر، أكبر غرفة تتسع لـ {v[1]}" if arabic
+                 else f"{len(fam)} room types sleep 4+, largest sleeps {v[1]}")
+        else:  # luxury
+            ps = [float(r.base_price) for r in rooms if r.base_price]
+            if not ps:
+                continue
+            v = sum(ps) / len(ps)
+            t = (f"متوسط سعر الغرفة {v:,.0f} جنيه في الليلة" if arabic else f"average room price {v:,.0f} EGP per night")
+        out.append((v, h, t))
+    out.sort(key=lambda x: x[0], reverse=True)
+    return out
+
+
+def best_clarify_reply(message: str, history: list[dict] | None, force: tuple | None = None,
+                       scope_override: dict | None = None) -> str | None:
     """Handles 'best room' / 'best branch': asks for the criterion, then answers from the database."""
     from app.database.session import SessionLocal
 
@@ -1211,13 +2175,23 @@ def best_clarify_reply(message: str, history: list[dict] | None) -> str | None:
     last = _last_assistant_text(history)
     crit = _criterion(m)
     kind = None
-    if CLARIFY_AR in last or CLARIFY_EN in last:
+    if not force and (CHEAP_Q.search(m) or PRICEY_Q.search(m)) and re.search(r"فرع|فروع|فندق|branch|hotel", m):
+        return None  # "ارخص غرفة في افضل فرع..." بتتحل في دالة الاسعار
+    if force:
+        kind, crit = force
+        if not crit:
+            crit = _criterion(m)  # the model gave no criterion but the guest wrote one ("انظف", "cleanest")
+        if not crit:
+            tag = (CLARIFY_BR_TAG_AR if kind == "branch" else CLARIFY_ROOM_TAG_AR)
+            return (CLARIFY_AR + "\n" + tag) if arabic else (CLARIFY_EN + "\n[" + ("branches" if kind == "branch" else "rooms") + "]")
+    elif CLARIFY_AR in last or CLARIFY_EN in last:
         # follow-up to our own question: the customer is answering the criterion
         kind = "branch" if CLARIFY_BR_TAG_AR in last or "[branches]" in last else "room"
         if not crit:
             return None
     else:
-        if COMPARE_Q.search(m) or not BEST_ROOM_Q.search(m):
+        clean_room = bool(CLEAN_Q.search(m)) and bool(ROOM_ONLY.search(m))
+        if COMPARE_Q.search(m) or not (BEST_ROOM_Q.search(m) or clean_room):
             return None
         is_room = bool(ROOM_ONLY.search(m))
         is_branch = bool(BRANCH_WORDS.search(m) or re.search(r"فرع|branch|hotel", m))
@@ -1227,7 +2201,9 @@ def best_clarify_reply(message: str, history: list[dict] | None) -> str | None:
         if not crit:
             tag = (CLARIFY_BR_TAG_AR if kind == "branch" else CLARIFY_ROOM_TAG_AR)
             return (CLARIFY_AR + "\n" + tag) if arabic else (CLARIFY_EN + "\n[" + ("branches" if kind == "branch" else "rooms") + "]")
-    scope = _scope_from_history(message, history)
+    # city/hotel typed now, else (only for a real follow-up) the one(s) of the last answer. A complete
+    # "best hotel" question never inherits the 3 hotels of a previous ranking.
+    scope = scope_override if scope_override is not None else _scope_from_history(message, history)
     db = SessionLocal()
     try:
         hotels = db.execute(
@@ -1238,76 +2214,156 @@ def best_clarify_reply(message: str, history: list[dict] | None) -> str | None:
             sel = hotels
         cname = (CRIT_NAME_AR if arabic else CRIT_NAME_EN)[crit]
         note = SAMPLE_NOTE_AR if arabic else SAMPLE_NOTE_EN
+        show_all = bool(SHOW_ALL_Q.search(m))
         if kind == "branch":
-            key = BR_KEY[crit]
-            rows = []
-            for h in sel:
-                sc = (HOTEL_EXTRA.get(h.name) or {}).get("ratings", {}).get(key)
-                if key == "cleanliness" and sc is None:
-                    sc = _hotel_metrics(h)["clean"]
-                if sc is not None:
-                    rows.append((float(sc), h))
+            crits = _criteria(m)
+            if len(crits) > 1:  # two or more criteria: rank by the sum of the positions, show each one's own data
+                per = {c: _branch_scores(c, sel, arabic) for c in crits}
+                common = [h for h in sel if all(any(x[1] is h for x in per[c]) for c in crits)]
+                if common:
+                    pos = {c: {id(x[1]): i for i, x in enumerate(per[c])} for c in crits}
+                    txt = {c: {id(x[1]): x[2] for x in per[c]} for c in crits}
+                    common.sort(key=lambda h: sum(pos[c][id(h)] for c in crits))
+                    names = [(CRIT_NAME_AR if arabic else CRIT_NAME_EN)[c] for c in crits]
+                    joined = (" و".join(names) if arabic else " and ".join(names))
+                    lines = []
+                    for i, h in enumerate(common, 1):
+                        detail = "\n   ".join(f"{(CRIT_NAME_AR if arabic else CRIT_NAME_EN)[c]}: {txt[c][id(h)]}" for c in crits)
+                        lines.append(f"{i}) {_ar_name(h) if arabic else h.name}\n   {detail}")
+                    head = (f"أفضل الفروع من حيث {joined}:" if arabic else f"Best branches for {joined}:")
+                    how = ("الترتيب بيجمع مركز الفرع في كل معيار بوزن متساوي." if arabic
+                           else "The ranking adds up each hotel's position in every criterion, equal weight.")
+                    return head + "\n" + "\n".join(lines) + "\n\n" + how + "\n" + note
+            rows = _branch_scores(crit, sel, arabic)
             if not rows:
                 return "مفيش بيانات مسجلة للمعيار ده." if arabic else "No recorded data for that criterion."
-            rows.sort(key=lambda x: -x[0])
-            lines = [f"{i}) {_ar_name(h) if arabic else h.name}: {sc}/10" for i, (sc, h) in enumerate(rows[:3], 1)]
+            limit = len(rows)  # all ranked branches (at most 8), nothing hidden
+            lines = [f"{i}) {_ar_name(h) if arabic else h.name}: {t}" for i, (v, h, t) in enumerate(rows[:limit], 1)]
             head = f"أفضل الفروع من حيث {cname}:" if arabic else f"Best branches for {cname}:"
-            return head + "\n" + "\n".join(lines) + "\n\n" + note
+            tail = ""
+            if len(rows) > limit:
+                tail = (f"\n(في {len(rows) - limit} فروع تانية، قولي \"الترتيب كله\" لو عايزه.)" if arabic
+                        else f"\n({len(rows) - limit} more hotels are ranked; say \"full ranking\" to see them all.)")
+            return head + "\n" + "\n".join(lines) + tail + "\n\n" + note
         # rooms
-        items = []
-        for h in sel:
-            for r in h.room_types:
-                if not r.is_active:
-                    continue
-                ex = ROOM_EXTRA.get((h.name, r.name), {})
-                am = ex.get("amenities", [])
-                rating = ex.get("room_rating")
-                if crit == "clean":
-                    hs = (HOTEL_EXTRA.get(h.name) or {}).get("ratings", {}).get("cleanliness") or _hotel_metrics(h)["clean"] or 0
-                    val = (float(hs), float(rating or 0))
-                    txt_ar = f"نضافة الفرع {hs}/10"
-                    txt_en = f"hotel cleanliness {hs}/10"
-                elif crit == "amen":
-                    val = (len(am), float(rating or 0))
-                    txt_ar = f"{len(am)} ميزة: " + "، ".join(_amen_names(am[:6], True))
-                    txt_en = f"{len(am)} features: " + ", ".join(_amen_names(am[:6], False))
-                elif crit == "price":
-                    if not r.base_price:
+        def room_item(c, h, r):
+            """(sort value, Arabic text, English text) of ONE room for ONE criterion, or None when the data is missing."""
+            ex = ROOM_EXTRA.get((h.name, r.name), {})
+            am = ex.get("amenities", [])
+            rating = ex.get("room_rating")
+            if c == "clean":
+                hs = (HOTEL_EXTRA.get(h.name) or {}).get("ratings", {}).get("cleanliness")
+                if hs is None:
+                    hs = _hotel_metrics(h)["clean"]
+                if hs is None:
+                    return None  # no recorded cleanliness: skip, never show "None/10" or "0/10"
+                return ((float(hs), float(rating or 0)), f"نضافة الفرع {float(hs):g}/10", f"hotel cleanliness {float(hs):g}/10")
+            if c == "amen":
+                return ((len(am), float(rating or 0)), f"{len(am)} ميزة: " + "، ".join(_amen_names(am[:6], True)),
+                        f"{len(am)} features: " + ", ".join(_amen_names(am[:6], False)))
+            if c == "price":
+                if not r.base_price:
+                    return None
+                return ((float(rating or 0) / float(r.base_price) * 1000, 0),
+                        f"{r.base_price:,.0f} جنيه في الليلة" + (f"، تقييم الغرفة {rating}/10" if rating else ""),
+                        f"{r.base_price:,.0f} EGP per night" + (f", room rating {rating}/10" if rating else ""))
+            if c == "view":
+                if (r.view_type or "") not in SEA_VIEWS:
+                    return None
+                return ((float(rating or 0), float(r.room_size_sqm or 0)),
+                        f"إطلالة {VIEW_SHORT_AR.get(r.view_type or '', r.view_type or '')}" + (f"، تقييم {rating}/10" if rating else ""),
+                        f"{r.view_type}" + (f", rating {rating}/10" if rating else ""))
+            if c == "size":
+                if not r.room_size_sqm:
+                    return None
+                return ((float(r.room_size_sqm), 0), f"{r.room_size_sqm:g} متر مربع", f"{r.room_size_sqm:g} sqm")
+            if c == "family":
+                return (((r.max_adults or 0) + (r.max_children or 0), float(rating or 0)),
+                        f"تتسع لـ {r.max_adults or 0} بالغين و{r.max_children or 0} أطفال",
+                        f"sleeps {r.max_adults or 0} adults and {r.max_children or 0} children")
+            # luxury
+            return ((float(rating or 0), float(r.base_price or 0)),
+                    (f"تقييم الغرفة {rating}/10، " if rating else "") + (f"{r.base_price:,.0f} جنيه في الليلة" if r.base_price else ""),
+                    (f"room rating {rating}/10" if rating else "") + (f", {r.base_price:,.0f} EGP per night" if r.base_price else ""))
+
+        crits = _criteria(m)
+        crits = crits if len(crits) > 1 else [crit]
+        per = {}
+        for c in crits:
+            lst = []
+            for h in sel:
+                for r in h.room_types:
+                    if not r.is_active:
                         continue
-                    val = (float(rating or 0) / float(r.base_price) * 1000, 0)
-                    txt_ar = f"{r.base_price:,.0f} جنيه في الليلة، تقييم الغرفة {rating}/10"
-                    txt_en = f"{r.base_price:,.0f} EGP per night, room rating {rating}/10"
-                elif crit == "view":
-                    vs = SEA_VIEWS if (r.view_type or "") in SEA_VIEWS else set()
-                    if not vs:
-                        continue
-                    val = (float(rating or 0), float(r.room_size_sqm or 0))
-                    txt_ar = f"إطلالة {VIEW_SHORT_AR.get(r.view_type or '', r.view_type or '')}، تقييم {rating}/10"
-                    txt_en = f"{r.view_type}, rating {rating}/10"
-                elif crit == "size":
-                    val = (float(r.room_size_sqm or 0), 0)
-                    txt_ar = f"{r.room_size_sqm:g} متر مربع" if r.room_size_sqm else "المساحة غير مسجلة"
-                    txt_en = f"{r.room_size_sqm:g} sqm" if r.room_size_sqm else "size not recorded"
-                elif crit == "family":
-                    val = ((r.max_adults or 0) + (r.max_children or 0), float(rating or 0))
-                    txt_ar = f"تتسع لـ {r.max_adults or 0} بالغين و{r.max_children or 0} أطفال"
-                    txt_en = f"sleeps {r.max_adults or 0} adults and {r.max_children or 0} children"
-                else:  # luxury
-                    val = (float(rating or 0), float(r.base_price or 0))
-                    txt_ar = f"تقييم الغرفة {rating}/10، " + (f"{r.base_price:,.0f} جنيه" if r.base_price else "")
-                    txt_en = f"room rating {rating}/10"
-                items.append((val, h, r, txt_ar, txt_en))
+                    it = room_item(c, h, r)
+                    if it:
+                        lst.append((it[0], h, r, it[1], it[2]))
+            lst.sort(key=lambda x: x[0], reverse=True)
+            per[c] = lst
+
+        if len(crits) > 1:  # two or more criteria: sum of the room's positions, each criterion's own data under it
+            common = [(h, r) for h in sel for r in h.room_types
+                      if r.is_active and all(any(x[2] is r for x in per[c]) for c in crits)]
+            if common:
+                pos = {c: {id(x[2]): i for i, x in enumerate(per[c])} for c in crits}
+                txt = {c: {id(x[2]): (x[3], x[4]) for x in per[c]} for c in crits}
+                common.sort(key=lambda hr: sum(pos[c][id(hr[1])] for c in crits))
+                limit = len(common) if show_all else 5
+                cn = CRIT_NAME_AR if arabic else CRIT_NAME_EN
+                lines = []
+                for i, (h, r) in enumerate(common[:limit], 1):
+                    detail = "\n   ".join(f"{cn[c]}: {txt[c][id(r)][0 if arabic else 1]}" for c in crits)
+                    lines.append(f"{i}) {r.name} ({_ar_name(h) if arabic else h.name})\n   {detail}")
+                joined = (" و".join(cn[c] for c in crits) if arabic else " and ".join(cn[c] for c in crits))
+                head = f"أفضل الغرف من حيث {joined}:" if arabic else f"Best rooms for {joined}:"
+                how = ("الترتيب بيجمع مركز الغرفة في كل معيار بوزن متساوي." if arabic
+                       else "The ranking adds up each room's position in every criterion, equal weight.")
+                tail = ""
+                if len(common) > limit:
+                    tail = (f"\n(وفي {len(common) - limit} غرف تانية مرتبة، قولي \"الترتيب كله\" لو عايزها.)" if arabic
+                            else f"\n({len(common) - limit} more rooms are ranked; say \"full ranking\" to see them all.)")
+                return head + "\n\n" + "\n".join(lines) + tail + "\n\n" + how + "\n" + note
+
+        items = per[crit]
         if not items:
             return "مفيش غرف مسجلة بالمواصفات دي." if arabic else "No matching rooms recorded."
-        items.sort(key=lambda x: x[0], reverse=True)
+        limit = len(items) if show_all else 5
         lines = []
-        for i, (val, h, r, ta, te) in enumerate(items[:5], 1):
+        for i, (val, h, r, ta, te) in enumerate(items[:limit], 1):
             hn = _ar_name(h) if arabic else h.name
             lines.append(f"{i}) {r.name} ({hn})\n   " + (ta if arabic else te))
         head = f"أفضل الغرف من حيث {cname}:" if arabic else f"Best rooms for {cname}:"
         return head + "\n\n" + "\n".join(lines) + "\n\n" + note
     finally:
         db.close()
+
+
+def show_all_ranking_reply(message: str, history) -> str | None:
+    """"ممكن الترتيب كله" / "full ranking" right after a top-3 / top-5 ranking: the same ranking, all of it.
+    The city/hotel is taken from what the GUEST asked, not from the 3 hotels the ranking printed."""
+    m = norm(message)
+    if not SHOW_ALL_Q.search(m) or len(m.split()) > 6:
+        return None
+    last = _last_assistant_text(history)
+    first = last.split("\n")[0] if last else ""
+    if first.startswith("أفضل الفروع من حيث") or first.startswith("Best branches for"):
+        kind = "branch"
+    elif first.startswith("أفضل الغرف من حيث") or first.startswith("Best rooms for"):
+        kind = "room"
+    else:
+        return None
+    names = CRIT_NAME_AR if re.search(r"[\u0600-\u06ff]", first) else CRIT_NAME_EN
+    crit = next((k for k, v in names.items() if v in first), None)
+    if not crit:
+        return None
+    scope = {"hotels": None, "cities": None}
+    for item in reversed((history or [])[-6:]):
+        if item.get("sender_type") == "CUSTOMER":
+            sc = detect_scope(item.get("content") or "")
+            if sc["hotels"] or sc["cities"]:
+                scope = sc
+                break
+    return best_clarify_reply(message, history, force=(kind, crit), scope_override=scope)
 
 
 # -------------------------------------------------------------- 6) retrieve
@@ -1376,29 +2432,89 @@ SYSTEM = (
     "5. If CONTEXT does not contain the answer, say so kindly and offer what you can help with: branches, rooms, views, cleanliness, services, restaurants.\n"
     "6. Do not say the words 'context' or 'sample'. Only if the customer asks whether the data is official, say it is sample data for a demo.\n"
     "7. Write plain text only: no asterisks, no markdown, no bold. Put each fact on its own short line.\n"
-    "8. Never write Chinese or any other language than LANGUAGE (hotel names may stay in English)."
+    "8. Never write Chinese or any other language than LANGUAGE (hotel names may stay in English).\n"
+    "9. Never write a score or number that is missing or None in CONTEXT; just leave it out."
 )
 
 
 async def rag_answer(message: str, history: list[dict] | None = None, hotel_id: int | None = None) -> str | None:
-    """Return a reply, or None so the caller uses the old exact flow (prices, booking, offers)."""
+    """Return a reply, or None so the caller uses the old exact flow (prices, booking, offers).
+
+    Order of understanding:
+      1. small talk by meaning (no history, no model needed)
+      2. the model reads the message FIRST: small talk / off topic / intent / a hard-typo city or hotel
+      3. branch overview ("where are your branches") - never uses the history
+      4. the exact database layers (history only when `history_allowed`)
+      5. the model's intent dispatched to the database, then RAG retrieval as the last resort"""
     try:
+        history = history or []
         arabic = is_arabic(message)
         talk = small_talk(message, arabic)
         if talk:
             return talk
+
+        nm = norm(message)
+        sc_own = detect_scope(message)
+        has_own = bool(sc_own["hotels"] or sc_own["cities"])
+        strong = bool(STRONG_DOMAIN.search(nm))
+        weak = bool(WEAK_DOMAIN.search(nm))
+        followish = bool(REF_CUE.search(nm) or FOLLOW_START.search(nm))
+        standalone = not (strong or has_own or followish)  # nothing in it points at hotels or at the chat
+
+        # ---- the model understands FIRST, the code then looks in the database ----
+        u0 = await llm_understand(message, history)
+        if u0:
+            logger.info("understood_first %s", u0)
+            it = u0.get("intent")
+            if it == "small_talk" and standalone and not weak:
+                t = talk_reply({MODEL_TALK_TO_CAT.get(u0.get("talk"), "greeting")}, arabic)
+                if t:
+                    return t
+            if it in ("small_talk", "off_topic", "other") and standalone and not weak and not u0.get("follow_up"):
+                return offtopic_reply(arabic)
+        elif standalone and not weak:  # model unavailable: no hotel word, no city, no follow-up wording
+            return offtopic_reply(arabic)
+        message = adopt_model_scope(message, u0, arabic)  # model repaired a hard typo in a city/hotel name
+        nm = norm(message)
+
+        overview = structured_branch_count_reply(message, history)
+        if overview:
+            return overview
+        full_rank = show_all_ranking_reply(message, history)
+        if full_rank:
+            return full_rank
+        details = explicit_details_reply(message, history)
+        if details:
+            return details
+        bprice = bare_price_followup_reply(message, history)
+        if bprice:
+            return bprice
+        follow = followup_scope_reply(message, history)
+        if follow:
+            return follow
+        ref = resolve_reference_reply(message, history)
+        if ref:
+            return ref
+        constrained = structured_room_reply(message, history, require_constraint=True)
+        if constrained:
+            return constrained
         best_r = best_clarify_reply(message, history)
         if best_r:
             return best_r
         cheap = structured_cheapest_reply(message, history)
         if cheap:
             return cheap
-        nm = norm(message)
-        if (PRICE_WORDS.search(nm) or ROOM_WORDS.search(nm)) and not OTHER_TOPIC.search(nm) \
-                and not BEST_ROOM_Q.search(nm) and not COMPARE_Q.search(nm) and not BOOKING_WORDS.search(nm):
-            direction = await llm_price_intent(message, history)
-            if direction:
-                ans = extreme_price_reply(message, direction == "max")
+        hotelish = (PRICE_WORDS.search(nm) or ROOM_WORDS.search(nm) or BRANCH_WORDS.search(nm)
+                    or BEST_ROOM_Q.search(nm) or COMPARE_Q.search(nm))
+        if hotelish and not OTHER_TOPIC.search(nm) and not BOOKING_WORDS.search(nm) and u0:
+            it = u0.get("intent")
+            if it in ("cheapest", "priciest"):
+                ans = extreme_price_reply(message, it == "priciest")
+                if ans:
+                    return ans
+            if it == "best":
+                kind = "branch" if u0.get("target") == "branch" else "room"
+                ans = best_clarify_reply(message, history, force=(kind, CRIT_FROM_MODEL.get(u0.get("criterion"))))
                 if ans:
                     return ans
         cmp_reply = structured_compare_best_reply(message, history)
@@ -1413,16 +2529,43 @@ async def rag_answer(message: str, history: list[dict] | None = None, hotel_id: 
         types = structured_room_types_reply(message, history)
         if types:
             return types
-        if PRICE_WORDS.search(norm(message)):
+        if PRICE_WORDS.search(nm):
             return None  # booking/offers/dates: old exact flow
 
+        # Everything the fast layer above could not place: the model said what is being asked,
+        # the code answers from the database.
+        if u0:
+            try:
+                understood = answer_from_understanding(u0, message, history)
+            except Exception:
+                logger.exception("understanding_dispatch_failed")
+                understood = None
+            if understood:
+                return understood
+
+        nm2 = nm
+        short_follow = len(nm2.split()) <= 7 and not PURE_PRICE.search(nm2) and not BOOKING_WORDS.search(nm2)
+        if (REFER.search(nm2) and len(nm2.split()) <= 8 and not OTHER_TOPIC.search(nm2)
+                and not COMPARE_Q.search(nm2) and not BEST_Q.search(nm2)):
+            return ("مش عارف أحدد الغرفة اللي تقصدها. اكتبي اسم الغرفة أو الفرع وأنا أقولك تفاصيلها." if arabic
+                    else "I could not tell which room you mean. Send the room or hotel name and I will give the details.")
         top, best, confident = await retrieve(message, hotel_id)
         for s, lex, c in top:
             logger.info("rag_hit score=%.3f kind=%s hotel=%s", s, c["kind"], c.get("hotel_name"))
         if not top or not confident:
+            if looks_offtopic(message):
+                return offtopic_reply(arabic)
+            if not OTHER_TOPIC.search(nm2):
+                detail = branch_detail_reply(message, history)
+                if detail:
+                    return detail
+            if (short_follow and not OTHER_TOPIC.search(nm2) and not COMPARE_Q.search(nm2)
+                    and not BEST_Q.search(nm2) and not BRANCH_WORDS.search(nm2)):
+                return ("مش متأكد إني فهمت قصدك. تقصد أنواع الغرف، ولا الأسعار، ولا تفاصيل الفرع؟" if arabic
+                        else "I am not sure what you mean. Room types, prices, or details about the hotel?")
             return None
         context = "\n\n".join(f"[{i + 1}] {c['text']}" for i, (_, _, c) in enumerate(top))
-        recent = "\n".join(f"{m.get('sender_type')}: {m.get('content')}" for m in (history or [])[-4:])
+        recent = "\n".join(f"{x.get('sender_type')}: {x.get('content')}" for x in history[-4:])
         prompt = (f"LANGUAGE: {'Arabic (Egyptian)' if arabic else 'English'}\n\nCONTEXT:\n{context}\n\n"
                   f"RECENT CHAT:\n{recent}\n\nCUSTOMER MESSAGE: {message}")
         reply = clean_reply_text(await generate_response(prompt, system_message=SYSTEM))
