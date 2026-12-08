@@ -1,19 +1,18 @@
-"""Load app/database/hotel_data.py into the database.
+"""Load the detailed HOTEL records from the centralized data module.
 
-    python -m app.database.load_hotel_data
+Use ``python -m app.database.load_all_hotel_data`` for the complete ordered load.
+This module remains available when only the HOTEL profile details need loading.
 
-Safe to run many times. The data file is the source of truth: after the run the
-database matches the file (extra services / restaurants / policies / FAQs of a
-listed hotel that are NOT in the file are switched off or removed).
+Existing VERIFIED records are not overwritten. Records absent from the source
+are retained in the database.
 Hotels and room types are matched by NAME. A hotel or room that does not exist
 yet in the database is skipped with a warning (create it with seed.py first).
-No sample_seed.py or complete_sample_data.py needed after this.
 """
 from __future__ import annotations
 
 from datetime import time
 
-from sqlalchemy import delete, select
+from sqlalchemy import select
 
 from app.database.hotel_data import FACILITIES, HOTELS
 from app.database.models import (
@@ -52,6 +51,8 @@ def _upsert(db, model, keys, values):
         obj = model(**keys, **values)
         db.add(obj)
     else:
+        if getattr(obj, "data_status", None) == "VERIFIED":
+            return obj
         for k, v in values.items():
             setattr(obj, k, v)
     db.flush()
@@ -100,13 +101,11 @@ def main():
                     "website_url": p.get("website"), "data_status": status})
 
             # services
-            keep = []
             for s in h.get("services", []):
                 if s["code"] not in facs:
                     warnings.append(f"{h['name']}: unknown service code {s['code']}")
                     continue
                 fid = facs[s["code"]].id
-                keep.append(fid)
                 _upsert(db, HotelPropertyFacility, {"property_id": hid, "facility_id": fid}, {
                     "description": s.get("description"), "location": s.get("location"),
                     "operating_hours": s.get("hours"),
@@ -114,9 +113,6 @@ def main():
                     "additional_charge": s.get("extra_charge"),
                     "is_available": s.get("available", True), "data_status": status})
                 stats["services"] += 1
-            db.execute(delete(HotelPropertyFacility).where(
-                HotelPropertyFacility.property_id == hid,
-                HotelPropertyFacility.facility_id.notin_(keep or [-1])))
 
             # restaurants
             names = []
@@ -130,9 +126,6 @@ def main():
                     "additional_charge": r.get("extra_charge"), "dress_code": r.get("dress_code"),
                     "is_active": True, "data_status": status})
                 stats["restaurants"] += 1
-            for r in db.scalars(select(HotelRestaurant).where(HotelRestaurant.property_id == hid)):
-                if r.name not in names:
-                    r.is_active = False
 
             # policies (cleanliness score is kept inside the CLEANLINESS policy)
             titles = []
@@ -146,9 +139,6 @@ def main():
                     "description": x["description"], "conditions": cond,
                     "is_active": True, "data_status": status})
                 stats["policies"] += 1
-            for x in db.scalars(select(HotelPolicy).where(HotelPolicy.property_id == hid)):
-                if (x.policy_type, x.title) not in titles:
-                    x.is_active = False
 
             # FAQs
             seen = set()
@@ -157,9 +147,6 @@ def main():
                 _upsert(db, HotelFAQ, {"property_id": hid, "language": lang, "question": q}, {
                     "category": category, "answer": a, "is_active": True, "data_status": status})
                 stats["faqs"] += 1
-            for f in db.scalars(select(HotelFAQ).where(HotelFAQ.property_id == hid)):
-                if (f.language, f.question) not in seen:
-                    f.is_active = False
 
             # rooms
             for r in h.get("rooms", []):
@@ -185,9 +172,6 @@ def main():
                 room.data_status = status
                 wanted = {feats[c].id for c in VIEW_FEATURES.get(r.get("view"), [])}
                 allview = {feats[c].id for c in VIEW_CODES if c in feats}
-                db.execute(delete(RoomTypeFeature).where(
-                    RoomTypeFeature.room_type_id == room.id,
-                    RoomTypeFeature.feature_id.in_(allview - wanted)))
                 for fid in wanted:
                     _upsert(db, RoomTypeFeature, {"room_type_id": room.id, "feature_id": fid}, {
                         "is_available": True, "data_status": status})

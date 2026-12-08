@@ -6,7 +6,7 @@ from app.services.chat_service import format_room_details_fallback, resolve_name
 from app.services.fuzzy_matching_service import DUPLEX_ALIASES, match_aliases
 
 
-def test_room_comparison_omits_missing_fields_and_internal_metadata():
+def test_room_details_explain_missing_fields_without_sample_warning():
     room = SimpleNamespace(
         id=17, name="Deluxe Room Sea View", name_ar=None, room_size_sqm=42,
         max_adults=2, max_occupancy=None, bed_type=None, view_type="Sea View",
@@ -16,8 +16,28 @@ def test_room_comparison_omits_missing_fields_and_internal_metadata():
     )
     answer = format_room_details_fallback([room], "English")
     assert "42" in answer and "Sea View" in answer
-    assert "Not recorded" not in answer and "SAMPLE" not in answer
+    assert "not recorded" in answer.casefold()
+    assert "SAMPLE" not in answer and "not confirmed by the hotel" not in answer.casefold()
     assert "private-source-id" not in answer and "Category:" not in answer
+
+
+def test_verified_room_with_missing_facts_does_not_receive_invented_values():
+    room = SimpleNamespace(
+        id=18, name="Junior Suite", name_ar=None, room_size_sqm=None,
+        max_adults=2, max_occupancy=None, max_children=0, bed_type=None,
+        view_type=None, bedroom_count=None, bathroom_count=None,
+        has_balcony=None, has_terrace=None, has_living_area=None,
+        has_dining_area=None, has_kitchenette=None, has_private_pool=None,
+        pool_access_type=None, indoor_amenities=[], outdoor_amenities=[],
+        family_features=[], distinguishing_features=[], included_services=[],
+        feature_links=[], data_status="VERIFIED",
+    )
+    answer = format_room_details_fallback([room], "English")
+    assert "size: not recorded" in answer.casefold()
+    assert "view: not recorded" in answer.casefold()
+    assert "bed configuration: not recorded" in answer.casefold()
+    assert "Private pool: not recorded" in answer
+    assert "sample" not in answer.casefold()
 
 
 def test_duplex_spellings_resolve_without_substitution():
@@ -59,7 +79,7 @@ def test_named_room_price_reply_hides_legacy_sample_plan_prices(monkeypatch):
     assert "Family Room Garden View" not in answer
     assert "Not currently available" in answer
     assert "SAMPLE" not in answer and "night" not in answer.casefold()
-    assert "offers" in answer.casefold() and "season" in answer.casefold()
+    assert "indicative" not in answer.casefold() and "experimental" not in answer.casefold()
 
 
 def test_room_comparison_summary_reports_actual_differences_only():

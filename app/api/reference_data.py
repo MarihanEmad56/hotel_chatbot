@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 
 from app.database.session import get_db
 from app.database.models import City, RoomFeature
+from app.services.hotel_operations_service import get_standard_meal_plan_types
 
 
 router = APIRouter(
@@ -59,3 +60,10 @@ def list_room_features(
             for feature in features
         ],
     }
+
+
+@router.get("/meal-plan-types")
+def list_meal_plan_types(db: Session = Depends(get_db)):
+    """List standard meal plan categories; this does not imply hotel availability."""
+    plans = get_standard_meal_plan_types(db)
+    return {"total_meal_plan_types": len(plans), "meal_plan_types": plans}

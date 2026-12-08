@@ -42,6 +42,14 @@ class RoomType(Base):
             name="ck_room_type_room_size_positive",
         ),
         CheckConstraint(
+            "reported_unit_count IS NULL OR reported_unit_count >= 0",
+            name="ck_room_type_reported_unit_count_non_negative",
+        ),
+        CheckConstraint(
+            "reported_unit_count IS NULL OR (unit_count_source IS NOT NULL AND unit_count_data_status IN ('SAMPLE', 'VERIFIED', 'UNVERIFIED') AND unit_count_verified_at IS NOT NULL)",
+            name="ck_room_type_unit_count_provenance",
+        ),
+        CheckConstraint(
             "base_price IS NULL OR (base_price > 0 AND base_price_currency_code = 'EGP' AND base_price_source IS NOT NULL AND base_price_data_status IN ('SAMPLE', 'VERIFIED') AND base_price_verified_at IS NOT NULL)",
             name="ck_room_type_base_price_provenance",
         ),
@@ -74,6 +82,13 @@ class RoomType(Base):
     distinguishing_features: Mapped[list] = mapped_column(JSONB, default=list, nullable=False)
     data_source_reference: Mapped[str | None] = mapped_column(String(1000), nullable=True)
     verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # Published number of units of this type. This is a hotel-reported aggregate,
+    # not a set of invented HotelRoom identifiers or date-bound availability.
+    reported_unit_count: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    unit_count_source: Mapped[str | None] = mapped_column(String(1000), nullable=True)
+    unit_count_data_status: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    unit_count_verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     # Customer-facing, date-independent base price. Only verified values belong
     # here; seasonal offers can be modeled separately without altering it.

@@ -17,6 +17,8 @@ class HotelRestaurant(Base):
     name: Mapped[str] = mapped_column(String(150), nullable=False)
     venue_type: Mapped[str] = mapped_column(String(50), nullable=False)
     cuisine: Mapped[str | None] = mapped_column(String(100))
+    venue_type_ar: Mapped[str | None] = mapped_column(String(80))
+    cuisine_ar: Mapped[str | None] = mapped_column(String(150))
     description: Mapped[str | None] = mapped_column(Text)
     location: Mapped[str | None] = mapped_column(String(150))
     operating_hours: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)

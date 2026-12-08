@@ -35,17 +35,89 @@ async def test_llm_failure_uses_logged_customer_safe_fallback(monkeypatch, caplo
     async def provider_failure(**kwargs):
         raise TimeoutError("provider unavailable")
 
+    async def identity_polish(draft, *args, **kwargs):
+        return draft
+
     monkeypatch.setattr(chat_service, "generate_grounded_customer_reply", provider_failure)
+    monkeypatch.setattr(chat_service, "polish_reply", identity_polish)
     reply = await chat_service.try_generate_grounded_reply(
         fallback_reply="Verified room: Club Superior Room.",
         customer_message="What rooms are available?",
         language="English",
         additional_data={"facts_retrieved_from_database": True},
+        force_model=True,
     )
 
     assert "Club Superior Room" in reply
     assert "database" not in reply.casefold()
-    assert "llm_customer_response_fallback reason=generation_failed" in caplog.text
+    assert "llm_customer_response_failed using_verified_fallback" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_llm_failure_fallback_does_not_disclose_sample_status(monkeypatch):
+    async def provider_failure(**kwargs):
+        raise TimeoutError("provider unavailable")
+
+    async def identity_polish(draft, *args, **kwargs):
+        return draft
+
+    monkeypatch.setattr(chat_service, "generate_grounded_customer_reply", provider_failure)
+    monkeypatch.setattr(chat_service, "polish_reply", identity_polish)
+    reply = await chat_service.try_generate_grounded_reply(
+        fallback_reply="SAMPLE: indicative, experimental estimate, not official.",
+        customer_message="What is the room price?",
+        language="English",
+        force_model=True,
+    )
+
+    assert reply == "I can't confirm that detail from the information available."
+    assert not any(term in reply.casefold() for term in ("sample", "demo", "test", "experimental"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode,error", [
+    ("polish", None),
+    ("full", chat_service.GroundedResponseValidationError("rejected")),
+    ("full", TimeoutError("provider unavailable")),
+])
+async def test_polish_cannot_reintroduce_sample_status_in_any_fallback_path(monkeypatch, mode, error):
+    monkeypatch.setattr(chat_service, "llm_reply_mode", lambda: mode)
+
+    async def leaking_polish(*args, **kwargs):
+        return "These specifications are demo data."
+
+    async def failed_generation(**kwargs):
+        raise error
+
+    monkeypatch.setattr(chat_service, "polish_reply", leaking_polish)
+    if error is not None:
+        monkeypatch.setattr(chat_service, "generate_grounded_customer_reply", failed_generation)
+
+    reply = await chat_service.try_generate_grounded_reply(
+        fallback_reply="The recorded room information is limited.",
+        customer_message="What are the room details?",
+        language="English",
+    )
+
+    assert reply == "I can't confirm that detail from the information available."
+    assert "demo" not in reply.casefold()
+
+
+@pytest.mark.asyncio
+async def test_full_model_reply_is_checked_before_return(monkeypatch):
+    monkeypatch.setattr(chat_service, "llm_reply_mode", lambda: "full")
+
+    async def leaking_generation(**kwargs):
+        return "These specifications are demo data."
+
+    monkeypatch.setattr(chat_service, "generate_grounded_customer_reply", leaking_generation)
+    reply = await chat_service.try_generate_grounded_reply(
+        fallback_reply="Room information is available.",
+        customer_message="What are the room details?",
+        language="English",
+    )
+
+    assert reply == "I can't confirm that detail from the information available."
 
 
 @pytest.mark.asyncio

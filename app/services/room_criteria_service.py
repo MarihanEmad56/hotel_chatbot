@@ -207,6 +207,7 @@ async def extract_room_criteria(
             response_format=CRITERIA_RESPONSE_SCHEMA,
             temperature=0.35,
             max_tokens=128,
+            purpose="room_criteria_extraction",
         ))
         if not isinstance(raw, dict):
             return {"status": "invalid", "criteria": existing_criteria or []}
@@ -230,6 +231,7 @@ async def extract_room_criteria(
                     response_format=CRITERIA_AUDIT_RESPONSE_SCHEMA,
                     temperature=0.35,
                     max_tokens=96,
+                    purpose="room_criteria_audit",
                 ))
                 missing = [
                     item for item in

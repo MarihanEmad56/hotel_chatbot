@@ -14,7 +14,7 @@
   let busy = false;
   let activeController = null;
   let conversationGeneration = 0;
-  const REQUEST_TIMEOUT_MS = 90000;
+  const REQUEST_TIMEOUT_MS = 120000;
   const copy = {
     en: {
       skip: 'Skip animation', online: 'HERE TO HELP', newChat: 'New conversation', guide: 'YOUR PERSONAL GUIDE',
@@ -22,7 +22,7 @@
       storyEyebrow: 'YOUR STAY, THOUGHTFULLY CONSIDERED', storyTitle: 'Discover a stay<br>that stays with you.',
       storyIntro: 'From the Mediterranean coast to the Red Sea, find the details that make your next escape exceptional.',
       ornament: 'A WARM WELCOME', storyFoot: 'THE RIXOS EXPERIENCE', messageLabel: 'Your message',
-      placeholder: '???????? ???????????????', send: '?????????? ??????????????', disclaimer: '\u064a\u0633\u0627\u0639\u062f\u0643 \u0627\u0644\u0645\u0631\u0627\u0641\u0642 \u0641\u064a \u0645\u0639\u0644\u0648\u0645\u0627\u062a \u0627\u0644\u0641\u0646\u0627\u062f\u0642 \u0648\u0627\u0644\u063a\u0631\u0641 \u0648\u0627\u0644\u062e\u062f\u0645\u0627\u062a \u0648\u0627\u0644\u0623\u0633\u0639\u0627\u0631 \u0627\u0644\u0623\u0633\u0627\u0633\u064a\u0629 \u0627\u0644\u0627\u0633\u062a\u0631\u0634\u0627\u062f\u064a\u0629.',
+      placeholder: 'Write your message…', send: 'Send message', disclaimer: 'Your concierge can help with hotel, room, facility and service information, and indicative base prices.',
       welcome: "Welcome. I'm your Rixos Guest Concierge. I can help you explore our hotels in Egypt, discover rooms and facilities, and ask about indicative base prices. How may I help you today?",
       typing: 'Finding the right information', timeout: 'The concierge is taking longer than expected. Please try again.',
       network: 'Connection unavailable. Please check your connection and try again.', generic: "I couldn't complete that request just now. Please try again shortly.",
@@ -34,7 +34,7 @@
       storyEyebrow: 'إقامة مدروسة بعناية', storyTitle: 'اكتشف إقامةً<br>تبقى في ذاكرتك.',
       storyIntro: 'من ساحل البحر المتوسط إلى البحر الأحمر، اكتشف التفاصيل التي تجعل عطلتك القادمة استثنائية.',
       ornament: 'أهلًا وسهلًا', storyFoot: 'تجربة ريكسوس', messageLabel: 'رسالتك',
-      placeholder: '???????? ???????????????', send: '?????????? ??????????????', disclaimer: '\u064a\u0633\u0627\u0639\u062f\u0643 \u0627\u0644\u0645\u0631\u0627\u0641\u0642 \u0641\u064a \u0645\u0639\u0644\u0648\u0645\u0627\u062a \u0627\u0644\u0641\u0646\u0627\u062f\u0642 \u0648\u0627\u0644\u063a\u0631\u0641 \u0648\u0627\u0644\u062e\u062f\u0645\u0627\u062a \u0648\u0627\u0644\u0623\u0633\u0639\u0627\u0631 \u0627\u0644\u0623\u0633\u0627\u0633\u064a\u0629 \u0627\u0644\u0627\u0633\u062a\u0631\u0634\u0627\u062f\u064a\u0629.',
+      placeholder: 'اكتب رسالتك…', send: 'إرسال الرسالة', disclaimer: 'يساعدك المرافق في معلومات الفنادق والغرف والخدمات والأسعار الأساسية الاسترشادية.',
       welcome: '\u0645\u0631\u062d\u0628\u064b\u0627\u060c \u064a\u0645\u0643\u0646\u0646\u064a \u0645\u0633\u0627\u0639\u062f\u062a\u0643 \u0641\u064a \u0627\u0633\u062a\u0643\u0634\u0627\u0641 \u0641\u0646\u0627\u062f\u0642\u0646\u0627 \u0648\u0627\u0644\u062a\u0639\u0631\u0641 \u0639\u0644\u0649 \u0627\u0644\u063a\u0631\u0641 \u0648\u0627\u0644\u0645\u0631\u0627\u0641\u0642 \u0648\u0627\u0644\u062e\u062f\u0645\u0627\u062a \u0648\u0627\u0644\u0623\u0633\u0639\u0627\u0631 \u0627\u0644\u0623\u0633\u0627\u0633\u064a\u0629 \u0627\u0644\u0627\u0633\u062a\u0631\u0634\u0627\u062f\u064a\u0629. \u0643\u064a\u0641 \u0623\u0633\u0627\u0639\u062f\u0643 \u0627\u0644\u064a\u0648\u0645\u061f',
       typing: 'أبحث عن المعلومات المناسبة', timeout: 'استغرق الرد وقتًا أطول من المتوقع. يرجى المحاولة مجددًا.',
       network: 'الاتصال غير متاح. تحقق من اتصالك ثم حاول مجددًا.', generic: 'تعذر إكمال طلبك الآن. يرجى المحاولة بعد قليل.',

@@ -19,7 +19,7 @@ OLLAMA_BASE_URL = os.getenv(
 
 OLLAMA_MODEL = os.getenv(
     "OLLAMA_MODEL",
-    "qwen3:4b",
+    "qwen2.5:7b-instruct",
 )
 
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "ollama").strip().lower()

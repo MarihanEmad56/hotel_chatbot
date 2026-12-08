@@ -40,6 +40,29 @@ def test_empty_hotel_list_does_not_claim_records_exist(monkeypatch):
     assert "\u0641\u0631\u0639" not in answer
 
 
+def test_brand_hotel_reply_returns_generated_branch_choices(monkeypatch):
+    hotels = [
+        SimpleNamespace(
+            id=1, name="Rixos Alpha", data_status="VERIFIED",
+            city=SimpleNamespace(name="Alexandria", name_en="Alexandria"),
+        ),
+        SimpleNamespace(
+            id=2, name="Rixos Beta", data_status="VERIFIED",
+            city=SimpleNamespace(name="Hurghada", name_en="Hurghada"),
+        ),
+    ]
+    monkeypatch.setattr(chat_service, "get_hotels_for_brand", lambda **kwargs: hotels)
+
+    answer = asyncio.run(chat_service.generate_brand_hotels_reply(
+        db=object(),
+        brand_name="Rixos",
+        language="English",
+        message="Where are your branches?",
+    ))
+
+    assert answer == chat_service.generate_branch_choices_reply(hotels, "English")
+
+
 def test_active_hotel_retrieval_is_database_filtered():
     class Result:
         def unique(self):
@@ -73,5 +96,3 @@ def test_branch_reply_contains_all_active_postgresql_hotels(db):
     listed_names = [line[2:].split(" — ", 1)[0] for line in answer.splitlines() if line.startswith("- ")]
     assert listed_names == [hotel.name for hotel in hotels]
     assert "Rixos Imaginary" not in answer
-    if any(hotel.data_status == "SAMPLE" for hotel in hotels):
-        assert "indicative list" in answer

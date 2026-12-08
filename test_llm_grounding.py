@@ -6,6 +6,7 @@ import pytest
 from app.services.llm_context_service import build_customer_response_context
 from app.services.llm_response_service import (
     GroundedResponseValidationError,
+    customer_safe_fallback,
     validate_customer_answer,
 )
 
@@ -29,7 +30,8 @@ def test_customer_context_redacts_only_internal_description_and_preserves_fields
 
     assert context["confirmed_hotel"]["name"] == "Rixos Montaza Alexandria"
     assert context["relevant_conversation_history"] == [
-        {"role": "customer", "message": "Tell me about Rixos Montaza Alexandria"}
+        {"role": "customer", "message": "Tell me about Rixos Montaza Alexandria"},
+        {"role": "assistant", "message": "It has a private pool."},
     ]
     record = context["verified_database_facts"]["room_catalog"]["items"][0]
     assert record["name"] == "Club Superior Room"
@@ -43,6 +45,29 @@ def test_customer_context_redacts_only_internal_description_and_preserves_fields
     assert context["verified_database_facts"]["availability"]["status"] == "unknown"
 
 
+def test_previous_assistant_private_pool_claim_is_not_verified_evidence():
+    context = json.loads(build_customer_response_context(
+        customer_message="Does the room have a private pool?",
+        conversation_history=[
+            {"sender_type": "ASSISTANT", "content": "It has a private pool."},
+        ],
+        hotel={"id": 1, "name": "Rixos Montaza Alexandria", "brand": "Rixos", "city": "Alexandria"},
+        room_results=[{
+            "room_type": {"name": "Club Superior Room"},
+            "availability": None,
+            "prices": [],
+            "features": [],
+        }],
+    ))
+
+    assert context["relevant_conversation_history"] == [
+        {"role": "assistant", "message": "It has a private pool."},
+    ]
+    assert context["verified_database_facts"]["room_catalog"]["items"][0]["verified_features"] == []
+    with pytest.raises(GroundedResponseValidationError, match="unverified facility or room feature"):
+        validate_customer_answer("It has a private pool.", context)
+
+
 @pytest.mark.parametrize("answer", [
     "The room is available for booking.",
     "This room costs EGP 4,000 per night.",
@@ -50,6 +75,14 @@ def test_customer_context_redacts_only_internal_description_and_preserves_fields
     "There is a 20% discount this week.",
     "Check-in is at 3 PM.",
     "These specifications are demo data.",
+    "This is sample data.",
+    "Those room details are test data.",
+    "These prices are experimental estimates.",
+    "The displayed values are synthetic data.",
+    "هذه البيانات تجريبية.",
+    "المواصفات دي تجريبية.",
+    "الأسعار المعروضة بيانات اختبار.",
+    "هذه المعلومات ديمو.",
 ])
 def test_unverified_factual_claims_are_rejected(answer):
     context = {
@@ -84,6 +117,21 @@ def test_natural_unknown_statements_are_allowed(answer):
         },
     }
     validate_customer_answer(answer, context)
+
+
+@pytest.mark.parametrize("answer", [
+    "Please test another wording.",
+    "You can sample the menu before choosing.",
+    "The demo starts after you select a date.",
+])
+def test_ordinary_test_sample_and_demo_words_are_not_provenance_disclosures(answer):
+    validate_customer_answer(answer, {"verified_database_facts": {}})
+
+
+@pytest.mark.parametrize("language", ["English", "Arabic"])
+def test_customer_safe_fallback_is_safe_and_idempotent(language):
+    safe = customer_safe_fallback("SAMPLE: these are demo data.", language)
+    assert customer_safe_fallback(safe, language) == safe
 
 
 def test_room_catalog_language_does_not_claim_date_availability():

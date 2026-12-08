@@ -55,6 +55,8 @@ class HotelPropertyFacility(Base):
     operating_hours: Mapped[dict | None] = mapped_column(JSONB)
     reservation_required: Mapped[bool | None] = mapped_column(Boolean)
     additional_charge: Mapped[bool | None] = mapped_column(Boolean)
+    # Structured details (e.g. pool depth, age range) so the bot never has to guess them.
+    attributes: Mapped[dict | None] = mapped_column(JSONB)
     data_status: Mapped[str] = mapped_column(String(20), nullable=False, default="SAMPLE")
 
     hotel = relationship(

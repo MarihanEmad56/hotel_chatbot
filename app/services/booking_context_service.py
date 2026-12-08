@@ -11,15 +11,55 @@ BOOKING_CONTEXT_FIELDS = {
     "current_city_id",
     "last_room_type_ids",
     "last_hotel_ids",
-    "room_search_criteria",
     "current_room_type_id",
     "current_service_code",
+    "current_meal_type",
+    "current_restaurant_name",
+    "current_airport_code",
+    "current_vehicle_type",
+    "current_feature_query",
+    "comparison_hotel_ids",
+    "previous_hotel_id",
     "current_topic",
     "requested_language",
     "pending_intent",
     "pending_message",
     "pending_brand_name",
+    "room_requirements",
+    "recommendation_preferences",
+    }
+
+RECOMMENDATION_PREFERENCE_FIELDS = {
+    "family", "couple", "pool", "sea", "budget", "luxury", "size",
+    "guests", "unsupported", "criterion", "facilities",
 }
+RECOMMENDATION_CRITERIA = {
+    "BEST_OVERALL", "BEST_SEA_VIEW", "BEST_GARDEN_VIEW", "BEST_FACILITIES",
+    "LOWEST_PRICE", "HIGHEST_PRICE", "BEST_ROOM_SIZE", "BEST_FAMILY",
+    "VIEW_UNSPECIFIED",
+}
+
+
+def _validate_recommendation_preferences(value: Any) -> None:
+    if not isinstance(value, dict):
+        raise TypeError("recommendation_preferences must be a dictionary.")
+    unknown = set(value) - RECOMMENDATION_PREFERENCE_FIELDS
+    if unknown:
+        raise ValueError(f"Unsupported recommendation preference fields: {sorted(unknown)}")
+    for field in RECOMMENDATION_PREFERENCE_FIELDS - {"guests", "unsupported", "criterion"}:
+        if field in value and not isinstance(value[field], bool):
+            raise TypeError(f"recommendation_preferences.{field} must be a boolean.")
+    guests = value.get("guests")
+    if guests is not None and (isinstance(guests, bool) or not isinstance(guests, int) or guests < 0):
+        raise TypeError("recommendation_preferences.guests must be a non-negative integer or None.")
+    unsupported = value.get("unsupported")
+    if unsupported is not None and (
+        not isinstance(unsupported, list) or any(not isinstance(item, str) for item in unsupported)
+    ):
+        raise TypeError("recommendation_preferences.unsupported must be a list of strings.")
+    criterion = value.get("criterion")
+    if criterion is not None and criterion not in RECOMMENDATION_CRITERIA:
+        raise ValueError("recommendation_preferences.criterion is not supported.")
 
 
 def get_booking_context(
@@ -59,6 +99,9 @@ def update_booking_context(
         raise ValueError(
             f"Unsupported booking context fields: {sorted(invalid_fields)}"
         )
+
+    if "recommendation_preferences" in updates:
+        _validate_recommendation_preferences(updates["recommendation_preferences"])
 
     conversation = (
         db.query(Conversation)

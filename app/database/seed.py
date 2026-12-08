@@ -6,6 +6,8 @@ from sqlalchemy import select
 
 from app.database.session import SessionLocal
 
+from app.database.hotel_data import cities_data, properties_data, room_types_data, features_data, room_feature_mapping, facilities_data, hotel_facility_mapping
+
 from app.database.models import (
     HotelBrand,
     City,
@@ -46,6 +48,8 @@ def get_or_create(db, model, lookup, values=None):
         db.flush()
 
     else:
+        if getattr(record, "data_status", None) == "VERIFIED":
+            return record
         for key, value in (values or {}).items():
             setattr(record, key, value)
 
@@ -86,13 +90,6 @@ def seed_database():
         # B. Egyptian cities
         # ------------------------------------------
 
-        cities_data = [
-            ("الإسكندرية", "Alexandria"),
-            ("العلمين", "Alamein"),
-            ("العلمين الجديدة", "New Alamein"),
-            ("شرم الشيخ", "Sharm El Sheikh"),
-            ("الغردقة", "Hurghada"),
-        ]
 
         cities = {}
 
@@ -116,138 +113,6 @@ def seed_database():
         # C. Rixos hotels and locations
         # ------------------------------------------
 
-        properties_data = [
-
-            {
-                "name": "Rixos Montaza Alexandria",
-                "city": "Alexandria",
-                "address": (
-                    "Montaza, Alexandria, El Montaza Palace Gardens, "
-                    "Alexandria Governorate, 21919, Egypt"
-                ),
-                "latitude": Decimal("31.2870090"),
-                "longitude": Decimal("30.0213790"),
-                "google_maps_url": (
-                    "https://www.google.com/maps/search/?api=1"
-                    "&query=31.2870090,30.0213790"
-                ),
-                "phone": "+20 17888",
-                "email": "rixos.montazaalexandria@accor.com",
-            },
-
-            {
-                "name": "Rixos Premium Alamein",
-                "city": "New Alamein",
-                "address": (
-                    "Kilo 107 North Coastal Road, "
-                    "New City Alamein, 51718, Egypt"
-                ),
-                "latitude": Decimal("30.8563296"),
-                "longitude": Decimal("28.9520377"),
-                "google_maps_url": (
-                    "https://www.google.com/maps/search/?api=1"
-                    "&query=30.8563296,28.9520377"
-                ),
-                "phone": "+20 11 11171305",
-                "email": "rixos.premiumalamein@accor.com",
-            },
-
-            {
-                "name": "Rixos Premium Seagate",
-                "city": "Sharm El Sheikh",
-                "address": (
-                    "South Sinai, Nabq Bay, "
-                    "46628 Sharm El Sheikh, Egypt"
-                ),
-                "latitude": Decimal("28.0382366483"),
-                "longitude": Decimal("34.4313179836"),
-                "google_maps_url": (
-                    "https://www.google.com/maps/search/?api=1"
-                    "&query=28.0382366483,34.4313179836"
-                ),
-                "phone": "+20 69 3710130",
-                "email": "rixos.premiumseagate@accor.com",
-            },
-
-            {
-                "name": "Rixos Premium Magawish Suites & Villas",
-                "city": "Hurghada",
-                "address": (
-                    "Safaga Road Km 12, Hurghada, "
-                    "Red Sea, 84517, Egypt"
-                ),
-                "latitude": Decimal("27.1466395"),
-                "longitude": Decimal("33.8299530"),
-                "google_maps_url": (
-                    "https://www.google.com/maps/search/?api=1"
-                    "&query=27.1466395,33.8299530"
-                ),
-                "phone": "+20 11 03250000",
-                "email": "rixos.premiummagawish@accor.com",
-            },
-
-            {
-                "name": "Rixos Radamis Sharm El Sheikh",
-                "city": "Sharm El Sheikh",
-                "address": (
-                    "Nabq Bay, 46619 Sharm El Sheikh, "
-                    "South Sinai, Egypt"
-                ),
-                "latitude": Decimal("28.0073922"),
-                "longitude": Decimal("34.4275792"),
-                "google_maps_url": (
-                    "https://www.google.com/maps/search/?api=1"
-                    "&query=28.0073922,34.4275792"
-                ),
-                "phone": "+20 69 3710077",
-                "email": "rixos.radamis@accor.com",
-            },
-
-            {
-                "name": "Rixos Sharm El Sheikh",
-                "city": "Sharm El Sheikh",
-                "address": (
-                    "South Sinai, Nabq Bay, "
-                    "46628 Sharm El Sheikh, Egypt"
-                ),
-                "latitude": Decimal("28.0296300"),
-                "longitude": Decimal("34.4380500"),
-                "google_maps_url": (
-                    "https://www.google.com/maps/search/?api=1"
-                    "&query=28.0296300,34.4380500"
-                ),
-                "phone": "+20 69 3710210",
-                "email": "rixos.sharmelsheikh@accor.com",
-            },
-
-            {
-                "name": "Club Privé by Rixos Sharm El Sheikh",
-                "city": "Sharm El Sheikh",
-                "address": (
-                    "Nabq Bay, 41669 Sharm El Sheikh, "
-                    "South Sinai, Egypt"
-                ),
-                "latitude": Decimal("28.0072645"),
-                "longitude": Decimal("34.4275720"),
-                "google_maps_url": (
-                    "https://www.google.com/maps/search/?api=1"
-                    "&query=28.0072645,34.4275720"
-                ),
-                "phone": "+20 69 3710077",
-                "email": "rixos.radamis@accor.com",
-            },
-
-            {
-                "name": "Rixos Alamein",
-                "city": "Alamein",
-                "address": None,
-                "latitude": None,
-                "longitude": None,
-                "google_maps_url": None,
-                "phone": None,
-                "email": None,
-            },
-        ]
 
         properties = {}
 
@@ -280,104 +145,6 @@ def seed_database():
         # D. Room types
         # ------------------------------------------
 
-        room_types_data = {
-
-            "Rixos Montaza Alexandria": [
-                "Club Superior Room",
-                "Deluxe Room Park View (Nariman)",
-                "Deluxe Room Sea View (Nariman)",
-                "Premium Room Beach Access",
-                "King Fouad Premium Room Sea View",
-                "Deluxe Suite Park View",
-                "Deluxe Suite Sea View",
-                "Family Duplex Suite",
-                "Salamlek Palace Grand Suite",
-                "Salamlek Palace Royal Suite",
-                "One Bedroom Bungalow",
-                "Two Bedroom Bungalow",
-                "Three Bedroom Bungalow",
-            ],
-
-            "Rixos Premium Alamein": [
-                "Deluxe Room King Bed",
-                "Deluxe Room Twin Beds",
-                "Premium Room Panoramic View",
-                "Club Superior Room",
-                "Chalet Beach Front",
-                "Junior Suite",
-                "Deluxe Suite",
-                "Premium Suite Panoramic View",
-                "Family Suite",
-                "Presidential Suite",
-                "Royal Suite",
-                "Club Junior Suite",
-                "One Bedroom Suite",
-                "Two Bedroom Suite",
-                "Studio",
-            ],
-
-            "Rixos Premium Seagate": [
-                "Superior Room (DEMO)",
-                "Deluxe Room (DEMO)",
-                "Premium Room (DEMO)",
-                "Family Room (DEMO)",
-                "Suite (DEMO)",
-            ],
-
-            "Rixos Premium Magawish Suites & Villas": [
-                "Deluxe Room Garden View King Bed",
-                "Deluxe Room Garden View Twin Bed",
-                "Suite King Bed",
-                "Suite Twin Beds",
-                "Lagoon Deluxe Suite",
-                "Lagoon Swim-up Suite",
-                "Superior Suite",
-                "Executive Family Suite",
-                "Pool Villa",
-                "Royal Villa",
-            ],
-
-            "Rixos Radamis Sharm El Sheikh": [
-                "Superior Room Tirana",
-                "Family Room Tirana",
-                "Junior Suite Tirana",
-                "Superior Room Blue Planet",
-                "Family Room Blue Planet",
-                "Junior Suite Blue Planet",
-                "Senior Suite Blue Planet",
-                "2 Bedroom Deluxe Suite",
-                "Superior Room Beach Side",
-                "Deluxe Room Beach Side",
-                "Premium Room Beach Side",
-                "Junior Suite Beach Side",
-                "Senior Suite Beach Side",
-                "Executive Suite Beach Side",
-                "Queen Suite Beach Side",
-                "Presidential Suite Beach Side",
-                "Royal Suite Beach Side",
-            ],
-
-            "Rixos Sharm El Sheikh": [
-                "Standard Room (DEMO)",
-                "Deluxe Room (DEMO)",
-                "Premium Room (DEMO)",
-                "Suite (DEMO)",
-            ],
-
-            "Club Privé by Rixos Sharm El Sheikh": [
-                "Private Villa (DEMO)",
-                "One Bedroom Villa (DEMO)",
-                "Two Bedroom Villa (DEMO)",
-                "Three Bedroom Villa (DEMO)",
-            ],
-
-            "Rixos Alamein": [
-                "Standard Room (DEMO)",
-                "Deluxe Room (DEMO)",
-                "Sea View Room (DEMO)",
-                "Suite (DEMO)",
-            ],
-        }
 
         room_type_records = []
 
@@ -416,80 +183,6 @@ def seed_database():
         # E. Room features
         # ------------------------------------------
 
-        features_data = [
-
-            {
-                "name": "Wi-Fi",
-                "code": "WIFI",
-                "description": "Wireless internet access.",
-            },
-
-            {
-                "name": "Mini Bar",
-                "code": "MINI_BAR",
-                "description": "Mini bar available inside the room.",
-            },
-
-            {
-                "name": "Jacuzzi",
-                "code": "JACUZZI",
-                "description": "Jacuzzi available in the room.",
-            },
-
-            {
-                "name": "Private Pool",
-                "code": "PRIVATE_POOL",
-                "description": "Private swimming pool.",
-            },
-
-            {
-                "name": "Beach Access",
-                "code": "BEACH_ACCESS",
-                "description": "Direct or designated beach access.",
-            },
-
-            {
-                "name": "Beach Front",
-                "code": "BEACH_FRONT",
-                "description": "Room or accommodation located directly by the beach.",
-            },
-
-            {
-                "name": "Swim-up Access",
-                "code": "SWIM_UP",
-                "description": "Direct access from the accommodation to a swimming pool.",
-            },
-
-            {
-                "name": "Kitchenette",
-                "code": "KITCHENETTE",
-                "description": "Small kitchen area inside the accommodation.",
-            },
-
-            {
-                "name": "Living Area",
-                "code": "LIVING_AREA",
-                "description": "Separate or designated living area.",
-            },
-
-            {
-                "name": "Dining Area",
-                "code": "DINING_AREA",
-                "description": "Dedicated dining area.",
-            },
-
-            {
-                "name": "Washing Machine",
-                "code": "WASHING_MACHINE",
-                "description": "Washing machine available inside the accommodation.",
-            },
-
-            {
-                "name": "Coffee Machine",
-                "code": "COFFEE_MACHINE",
-                "description": "Coffee machine available inside the accommodation.",
-            },
-        ]
 
         feature_records = {}
 
@@ -514,19 +207,6 @@ def seed_database():
         # F. Link clearly identified room features
         # ------------------------------------------
 
-        room_feature_mapping = {
-            "Premium Room Beach Access": [
-                "BEACH_ACCESS",
-            ],
-
-            "Chalet Beach Front": [
-                "BEACH_FRONT",
-            ],
-
-            "Lagoon Swim-up Suite": [
-                "SWIM_UP",
-            ],
-        }
 
         for room_type in room_type_records:
 
@@ -555,68 +235,6 @@ def seed_database():
         # G. Hotel facilities
         # ------------------------------------------
 
-        facilities_data = [
-
-            {
-                "name": "Private Beach",
-                "code": "PRIVATE_BEACH",
-                "description": "Private beach facility.",
-            },
-
-            {
-                "name": "Swimming Pool",
-                "code": "SWIMMING_POOL",
-                "description": "Swimming pool facility.",
-            },
-
-            {
-                "name": "Restaurant",
-                "code": "RESTAURANT",
-                "description": "Restaurant facility.",
-            },
-
-            {
-                "name": "Spa",
-                "code": "SPA",
-                "description": "Spa and wellness facility.",
-            },
-
-            {
-                "name": "Gym",
-                "code": "GYM",
-                "description": "Fitness center facility.",
-            },
-
-            {
-                "name": "Kids Club",
-                "code": "KIDS_CLUB",
-                "description": "Children's club and activities.",
-            },
-
-            {
-                "name": "Water Sports",
-                "code": "WATER_SPORTS",
-                "description": "Water sports activities.",
-            },
-
-            {
-                "name": "Indoor Swimming Pool",
-                "code": "INDOOR_POOL",
-                "description": "Indoor swimming pool facility.",
-            },
-
-            {
-                "name": "Conference Facilities",
-                "code": "CONFERENCE_FACILITIES",
-                "description": "Meeting and conference facilities.",
-            },
-
-            {
-                "name": "Parking",
-                "code": "PARKING",
-                "description": "Guest parking facility.",
-            },
-        ]
 
         facility_records = {}
 
@@ -648,94 +266,6 @@ def seed_database():
         # before production.
         # ------------------------------------------
 
-        hotel_facility_mapping = {
-
-            "Rixos Montaza Alexandria": [
-                "PRIVATE_BEACH",
-                "SWIMMING_POOL",
-                "RESTAURANT",
-                "SPA",
-                "GYM",
-                "KIDS_CLUB",
-                "PARKING",
-            ],
-
-            "Rixos Premium Alamein": [
-                "PRIVATE_BEACH",
-                "SWIMMING_POOL",
-                "RESTAURANT",
-                "SPA",
-                "GYM",
-                "KIDS_CLUB",
-                "WATER_SPORTS",
-                "PARKING",
-            ],
-
-            "Rixos Premium Seagate": [
-                "PRIVATE_BEACH",
-                "SWIMMING_POOL",
-                "RESTAURANT",
-                "SPA",
-                "GYM",
-                "KIDS_CLUB",
-                "WATER_SPORTS",
-                "CONFERENCE_FACILITIES",
-                "PARKING",
-            ],
-
-            "Rixos Premium Magawish Suites & Villas": [
-                "PRIVATE_BEACH",
-                "SWIMMING_POOL",
-                "RESTAURANT",
-                "SPA",
-                "GYM",
-                "KIDS_CLUB",
-                "WATER_SPORTS",
-                "PARKING",
-            ],
-
-            "Rixos Radamis Sharm El Sheikh": [
-                "PRIVATE_BEACH",
-                "SWIMMING_POOL",
-                "RESTAURANT",
-                "SPA",
-                "GYM",
-                "KIDS_CLUB",
-                "WATER_SPORTS",
-                "CONFERENCE_FACILITIES",
-                "PARKING",
-            ],
-
-            "Rixos Sharm El Sheikh": [
-                "PRIVATE_BEACH",
-                "SWIMMING_POOL",
-                "RESTAURANT",
-                "SPA",
-                "GYM",
-                "KIDS_CLUB",
-                "WATER_SPORTS",
-                "PARKING",
-            ],
-
-            "Club Privé by Rixos Sharm El Sheikh": [
-                "PRIVATE_BEACH",
-                "SWIMMING_POOL",
-                "RESTAURANT",
-                "SPA",
-                "GYM",
-                "PARKING",
-            ],
-
-            "Rixos Alamein": [
-                "PRIVATE_BEACH",
-                "SWIMMING_POOL",
-                "RESTAURANT",
-                "SPA",
-                "GYM",
-                "KIDS_CLUB",
-                "PARKING",
-            ],
-        }
 
         hotel_facility_links_count = 0
 

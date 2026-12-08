@@ -18,6 +18,34 @@ def _room_by_name(rooms, name):
     return next(room for room in rooms if room.name == name)
 
 
+def test_room_catalog_then_colloquial_plural_features_followup_uses_all_saved_types(db):
+    hotel = get_hotel_by_name(db, "Rixos Radamis Sharm El Sheikh")
+    rooms = get_room_types_by_hotel(db, hotel.id)
+    conversation = create_conversation(db)
+    update_booking_context(db, conversation.conversation_id, {
+        "current_hotel_id": hotel.id,
+        "last_room_type_ids": [room.id for room in rooms],
+        "current_topic": "room_catalog",
+    })
+
+    reply = asyncio.run(chat_service.generate_room_reply(
+        db=db,
+        hotel=hotel,
+        language="Arabic",
+        message="\u0645\u0645\u064a\u0632\u0627\u062a\u0647\u0645 \u0625\u064a\u0647\u061f",
+        conversation_context=[
+            {"sender_type": "CUSTOMER", "content": "\u0627\u0639\u0631\u0636 \u0623\u0646\u0648\u0627\u0639 \u0627\u0644\u063a\u0631\u0641"},
+            {"sender_type": "ASSISTANT", "content": "\u0623\u0646\u0648\u0627\u0639 \u0627\u0644\u063a\u0631\u0641"},
+        ],
+        conversation_id=conversation.conversation_id,
+    ))
+
+    assert all(room.name in reply for room in rooms)
+    assert "\u062a\u0641\u0627\u0635\u064a\u0644 \u0623\u0646\u0648\u0627\u0639 \u0627\u0644\u063a\u0631\u0641" in reply
+    assert "\u0627\u0644\u0645\u0633\u0627\u062d\u0629" in reply
+    assert "\u062a\u062c\u0631\u064a\u0628\u064a\u0629" in reply
+
+
 def test_selected_room_pair_survives_feature_followups_and_explanation(db, monkeypatch):
     hotel = get_hotel_by_name(db, "Rixos Montaza Alexandria")
     assert hotel is not None
@@ -134,6 +162,11 @@ def test_feature_followup_phrases_are_understood_as_room_explanations():
     )
 
     context = {"current_topic": "room_comparison", "last_room_type_ids": [21, 22]}
+    assert is_room_feature_listing_request("\u0645\u0645\u064a\u0632\u0627\u062a\u0647\u0645 \u0625\u064a\u0647\u061f")
+    catalog_context = {"current_topic": "room_catalog", "last_room_type_ids": [21, 22]}
+    assert is_room_explanation_followup("\u0647\u0645", catalog_context)
+    assert is_room_explanation_followup("\u062f\u064a", catalog_context)
+    assert is_room_explanation_followup("\u0643\u0644 \u0648\u0627\u062d\u062f\u0629 \u0641\u064a\u0647\u0645", catalog_context)
     assert is_room_feature_listing_request("ممكن تشرح لي المميزات؟")
     assert is_room_feature_listing_request("مميزات الغرفتين دول اشرحهم بالتفصيل")
     assert is_room_selection_reference("الاتنين")

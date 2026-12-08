@@ -21,6 +21,8 @@ class HotelPolicy(Base):
     policy_type: Mapped[str] = mapped_column(String(50), nullable=False)
     title: Mapped[str] = mapped_column(String(150), nullable=False)
     description: Mapped[str] = mapped_column(Text, nullable=False)
+    title_ar: Mapped[str | None] = mapped_column(String(150))
+    description_ar: Mapped[str | None] = mapped_column(Text)
     conditions: Mapped[dict] = mapped_column(JSONB, default=dict, nullable=False)
     valid_from: Mapped[date | None] = mapped_column(Date)
     valid_to: Mapped[date | None] = mapped_column(Date)

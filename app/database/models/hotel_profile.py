@@ -19,6 +19,8 @@ class HotelProfile(Base):
     hotel_category: Mapped[str | None] = mapped_column(String(80))
     star_rating: Mapped[int | None] = mapped_column(SmallInteger)
     highlights: Mapped[list] = mapped_column(JSONB, default=list, nullable=False)
+    description_ar: Mapped[str | None] = mapped_column(Text)
+    highlights_ar: Mapped[list] = mapped_column(JSONB, default=list, nullable=False)
     check_in_time: Mapped[time | None] = mapped_column(Time)
     check_out_time: Mapped[time | None] = mapped_column(Time)
     reception_hours: Mapped[str | None] = mapped_column(String(100))

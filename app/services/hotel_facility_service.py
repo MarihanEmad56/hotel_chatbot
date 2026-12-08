@@ -75,17 +75,20 @@ def get_hotel_facilities_by_name(
         "facilities": [
             {
                 "name": link.facility.name,
+                "name_ar": link.facility.name_ar,
                 "code": link.facility.code,
                 "description": (
                     link.description
                     or link.facility.description
                 ),
+                "description_ar": link.facility.description_ar,
                 "is_available": link.is_available,
                 "category": link.facility.category,
                 "location": link.location,
                 "operating_hours": link.operating_hours,
                 "reservation_required": link.reservation_required,
                 "additional_charge": link.additional_charge,
+                "attributes": link.attributes,
                 "data_status": link.data_status,
             }
             for link in facilities

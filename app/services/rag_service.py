@@ -17,17 +17,33 @@ What is new in version 3 (the "understand, don't memorise" fixes):
   * No "None/10": missing scores are skipped or shown as "not recorded".
 """
 import json
+import hashlib
 import logging
 import math
 import os
 import re
+import shutil
+import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.database.models import HotelProperty
+from app.database.models import (
+    City,
+    HotelFAQ,
+    HotelFacility,
+    HotelPolicy,
+    HotelProfile,
+    HotelProperty,
+    HotelPropertyFacility,
+    HotelRestaurant,
+    RoomFeature,
+    RoomType,
+    RoomTypeFeature,
+)
 from app.services.llm_service import generate_response
 
 # Arabic words for views and facilities
@@ -61,6 +77,9 @@ logger = logging.getLogger(__name__)
 
 OLLAMA_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
 EMBED_MODEL = os.getenv("EMBED_MODEL", "bge-m3")
+# Dimensions are checked separately from the model name; equal dimensions do
+# not establish that vectors came from the same embedding model.
+EMBEDDING_DIMENSIONS = {"bge-m3": 1024}
 INDEX_PATH = Path(os.getenv("RAG_INDEX_PATH", "rag_index.json"))
 RAG_MIN_SCORE = float(os.getenv("RAG_MIN_SCORE", "0.45"))
 RAG_TOP_K = int(os.getenv("RAG_TOP_K", "6"))
@@ -236,11 +255,149 @@ def _fuzzy_scope(m: str):
 
 
 # ---------------------------------------------------------- 1) DB -> chunks
+def _source_ref(source_type: str, source_id) -> dict[str, str]:
+    return {"source_type": source_type, "source_id": str(source_id)}
+
+
+def _document_source(source_type: str, source_id, language="mixed") -> dict:
+    return {
+        "source_type": source_type,
+        "source_id": str(source_id),
+        "source_refs": [_source_ref(source_type, source_id)],
+        "chunk_index": 0,
+        "language": language,
+    }
+
+
+def _attach_source_metadata(chunks: list[dict], hotels: list) -> list[dict]:
+    """Attach references to aggregates; direct records carry IDs when generated."""
+    hotels_by_id = {hotel.id: hotel for hotel in hotels}
+
+    def refs_for_hotel(hotel):
+        refs = [_source_ref("hotel_properties", hotel.id)]
+        if hotel.profile:
+            refs.append(_source_ref("hotel_profiles", hotel.profile.property_id))
+        if hotel.city:
+            refs.append(_source_ref("cities", hotel.city.id))
+        return refs
+
+    def finish(chunk, source_type, source_id, refs=None, language="mixed"):
+        chunk.update({
+            "source_type": source_type,
+            "source_id": str(source_id),
+            "source_refs": sorted(
+                { (ref["source_type"], ref["source_id"]): ref for ref in (refs or [_source_ref(source_type, source_id)]) }.values(),
+                key=lambda ref: (ref["source_type"], ref["source_id"]),
+            ),
+            "chunk_index": 0,
+            "language": language,
+        })
+        return chunk
+
+    for chunk in chunks:
+        kind = chunk.get("kind")
+        hotel_id = chunk.get("hotel_id")
+        hotel = hotels_by_id.get(hotel_id) if hotel_id is not None else None
+        text = chunk.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("RAG source produced an empty document.")
+
+        if kind == "global":
+            if text.startswith("All hotels"):
+                refs = [ref for hotel_row in hotels for ref in refs_for_hotel(hotel_row)]
+                finish(chunk, "derived:hotel_directory", "all_active_hotels", refs)
+            elif text.startswith("Which hotels"):
+                refs = [ref for hotel_row in hotels for ref in refs_for_hotel(hotel_row)]
+                refs.extend(_source_ref("room_types", room.id) for hotel_row in hotels
+                            for room in hotel_row.room_types if room.is_active)
+                finish(chunk, "derived:global_view_directory", "all_active_room_views", refs)
+            else:
+                raise ValueError("Unrecognized global RAG document.")
+            continue
+
+        if kind == "global_city":
+            city = next((hotel_row.city for hotel_row in hotels
+                         if hotel_row.city and str(hotel_row.city.id) == str(chunk.get("city_id"))), None)
+            if city is None:
+                raise ValueError("City summary has no matching source city.")
+            refs = [_source_ref("cities", city.id)]
+            refs.extend(_source_ref("hotel_properties", hotel_row.id) for hotel_row in hotels
+                        if hotel_row.city_id == city.id)
+            finish(chunk, "derived:city_hotel_directory", city.id, refs)
+            continue
+
+        if kind == "global_ranking":
+            ranking_rows = [
+                (hotel_row, policy) for hotel_row in hotels for policy in hotel_row.policies
+                if policy.is_active and policy.policy_type == "CLEANLINESS"
+                and (policy.conditions or {}).get("cleanliness_score") is not None
+            ]
+            finish(chunk, "derived:cleanliness_ranking", "active_cleanliness_policies",
+                   [_source_ref("hotel_policies", policy.id) for _hotel_row, policy in ranking_rows] +
+                   [_source_ref("hotel_properties", hotel_row.id) for hotel_row, _policy in ranking_rows])
+            continue
+
+        if hotel is None:
+            raise ValueError(f"RAG document kind {kind!r} has no matching hotel source.")
+
+        if kind == "hotel":
+            finish(chunk, "hotel_properties", chunk.get("source_id", hotel.id), refs_for_hotel(hotel))
+        elif kind == "services_text":
+            if hotel.profile is None:
+                raise ValueError("Service text has no matching hotel profile.")
+            finish(chunk, "hotel_profiles", chunk.get("source_id", hotel.profile.property_id),
+                   [_source_ref("hotel_profiles", hotel.profile.property_id)])
+        elif kind == "services":
+            links = [link for link in hotel.facility_links if link.is_available and link.facility]
+            refs = refs_for_hotel(hotel) + [ref for link in links for ref in (
+                _source_ref("hotel_property_facilities", link.id),
+                _source_ref("hotel_facilities", link.facility.id),
+            )]
+            finish(chunk, "derived:hotel_facility_summary", f"hotel:{hotel.id}", refs)
+        elif kind == "room":
+            room = next((row for row in hotel.room_types if row.id == chunk.get("room_id") and row.is_active), None)
+            if room is None:
+                raise ValueError("Room document has no matching active room type.")
+            if chunk.get("source_type") != "room_types" or str(chunk.get("source_id")) != str(room.id):
+                raise ValueError("Room document is missing its directly assigned room type ID.")
+            refs = [_source_ref("room_types", room.id), _source_ref("hotel_properties", hotel.id)]
+            refs.extend(_source_ref("room_type_features", link.id) for link in room.feature_links
+                        if link.is_available and link.feature)
+            refs.extend(_source_ref("room_features", link.feature.id) for link in room.feature_links
+                        if link.is_available and link.feature)
+            finish(chunk, "room_types", room.id, refs)
+        elif kind == "views":
+            rooms = [room for room in hotel.room_types if room.is_active]
+            finish(chunk, "derived:hotel_room_views", f"hotel:{hotel.id}",
+                   refs_for_hotel(hotel) +
+                   [_source_ref("room_types", room.id) for room in rooms])
+        elif kind in {"policy", "cleanliness"}:
+            source_id = chunk.get("source_id")
+            if chunk.get("source_type") != "hotel_policies" or source_id is None:
+                raise ValueError(f"{kind} document is missing its directly assigned policy ID.")
+            finish(chunk, "hotel_policies", source_id)
+        elif kind == "faq":
+            source_id = chunk.get("source_id")
+            if chunk.get("source_type") != "hotel_faqs" or source_id is None:
+                raise ValueError("FAQ document is missing its directly assigned FAQ ID.")
+            finish(chunk, "hotel_faqs", source_id, language=chunk.get("language", "mixed"))
+        elif kind == "restaurant":
+            restaurants = [restaurant for restaurant in hotel.restaurants if restaurant.is_active]
+            finish(chunk, "derived:hotel_restaurant_summary", f"hotel:{hotel.id}",
+                   refs_for_hotel(hotel) +
+                   [_source_ref("hotel_restaurants", restaurant.id) for restaurant in restaurants])
+        else:
+            raise ValueError(f"Unsupported RAG document kind {kind!r}.")
+    return chunks
+
+
 def build_chunks(db: Session) -> list[dict]:
     chunks: list[dict] = []
     hotels = db.execute(
         select(HotelProperty).where(HotelProperty.is_active.is_(True)).order_by(HotelProperty.id)
     ).scalars().all()
+    if not hotels:
+        raise RuntimeError("No active hotel source records; refusing to reconcile the RAG index.")
 
     overview, by_city, view_map, clean_rank = [], {}, {}, []
 
@@ -254,18 +411,18 @@ def build_chunks(db: Session) -> list[dict]:
         stars = p.star_rating if p else ""
 
         overview.append(f"{h.name} / {name_ar} - {city_en} / {city_ar} - {stars} stars")
-        by_city.setdefault((city_en, city_ar), []).append(f"{h.name} / {name_ar}")
+        by_city.setdefault((h.city_id, city_en, city_ar), []).append(f"{h.name} / {name_ar}")
 
         # --- hotel profile
         if p:
-            chunks.append({**meta, "kind": "hotel", "text": (
+            chunks.append({**meta, **_document_source("hotel_properties", h.id), "kind": "hotel", "text": (
                 f"{head}. Address: {h.address or ''}. Stars: {stars}. {p.description or ''} "
                 f"Highlights: {_j(p.highlights)}. Check-in {p.check_in_time or ''}, check-out {p.check_out_time or ''}. "
                 f"Reception: {p.reception_hours or ''}. Accessibility: {p.accessibility_information or ''}")})
             if p.service_information:
                 chunks.append({**meta, "kind": "services_text", "text": f"{head}. Services and overview / الخدمات: {p.service_information}"})
         else:
-            chunks.append({**meta, "kind": "hotel", "text": f"{head}. Address: {h.address or ''}"})
+            chunks.append({**meta, **_document_source("hotel_properties", h.id), "kind": "hotel", "text": f"{head}. Address: {h.address or ''}"})
 
         # --- facilities / services
         fac_lines = []
@@ -294,8 +451,8 @@ def build_chunks(db: Session) -> list[dict]:
             view_ar = VIEW_AR.get(view, "")
             views_here.setdefault(view, []).append(r.name)
             feats = [lk.feature.name for lk in r.feature_links if lk.is_available and lk.feature]
-            price = f"From {r.base_price:,.0f} {r.base_price_currency_code or 'EGP'} per night (indicative)." if r.base_price else ""
-            chunks.append({**meta, "kind": "room", "room_id": r.id, "text": (
+            price = f"From {r.base_price:,.0f} {r.base_price_currency_code or 'EGP'} per night." if r.base_price else ""
+            chunks.append({**meta, **_document_source("room_types", r.id), "kind": "room", "room_id": r.id, "text": (
                 f"{head}. Room: {r.name} / {r.name_ar or ''}. Type: {r.accommodation_type}, {r.room_category or ''}. "
                 f"Bed / السرير: {r.bed_type or ''} ({'سريرين منفصلين / two single beds' if 'twin' in (r.bed_type or '').lower() else 'سرير واحد كبير / one big bed'}). View / الإطلالة: {view} / {view_ar}. Size: {r.room_size_sqm or ''} sqm. "
                 f"Max adults {r.max_adults}, max children {r.max_children}. Balcony: {_yn(r.has_balcony)}. Terrace: {_yn(r.has_terrace)}. "
@@ -318,14 +475,14 @@ def build_chunks(db: Session) -> list[dict]:
                 if score is not None:
                     clean_rank.append((float(score), h.name, name_ar))
                 # never write "None/10" into the text the model reads
-                score_txt = f"Cleanliness score: {float(score):g}/10 (sample). " if score is not None else ""
-                chunks.append({**meta, "kind": "cleanliness", "text": (
+                score_txt = f"Cleanliness score: {float(score):g}/10. " if score is not None else ""
+                chunks.append({**meta, **_document_source("hotel_policies", pol.id), "kind": "cleanliness", "text": (
                     f"{head}. Cleanliness and hygiene / النظافة والتعقيم. {score_txt}{pol.description}")})
             else:
-                chunks.append({**meta, "kind": "policy", "text": f"{head}. Policy ({pol.policy_type}): {pol.title}. {pol.description}"})
+                chunks.append({**meta, **_document_source("hotel_policies", pol.id), "kind": "policy", "text": f"{head}. Policy ({pol.policy_type}): {pol.title}. {pol.description}"})
         for f in h.faqs:
             if f.is_active:
-                chunks.append({**meta, "kind": "faq", "text": f"{head}. Q: {f.question} A: {f.answer}"})
+                chunks.append({**meta, **_document_source("hotel_faqs", f.id, f.language), "kind": "faq", "text": f"{head}. Q: {f.question} A: {f.answer}"})
         rests = [rs for rs in h.restaurants if rs.is_active]
         if rests:
             chunks.append({**meta, "kind": "restaurant", "text": (
@@ -336,8 +493,8 @@ def build_chunks(db: Session) -> list[dict]:
     # --- global chunks (hotel_id None)
     g = {"hotel_id": None, "hotel_name": "", "city_en": "", "city_ar": ""}
     chunks.append({**g, "kind": "global", "text": "All hotels / كل الفروع والفنادق: " + "; ".join(overview)})
-    for (c_en, c_ar), names in by_city.items():
-        chunks.append({**g, "kind": "global_city", "city_en": c_en, "city_ar": c_ar, "text": (
+    for (city_id, c_en, c_ar), names in by_city.items():
+        chunks.append({**g, "kind": "global_city", "city_id": city_id, "city_en": c_en, "city_ar": c_ar, "text": (
             f"Hotels in {c_en} / الفنادق في {c_ar}: " + "; ".join(names))})
     if view_map:
         chunks.append({**g, "kind": "global", "text": "Which hotels have which room views / مين عنده اطلالة ايه: " + " | ".join(
@@ -345,9 +502,9 @@ def build_chunks(db: Session) -> list[dict]:
     if clean_rank:
         clean_rank.sort(reverse=True)
         chunks.append({**g, "kind": "global_ranking", "text": (
-            "Cleanliness ranking, cleanest hotel first / ترتيب النظافة، الأنظف الأول (sample scores out of 10): " + "; ".join(
+            "Cleanliness ranking, cleanest hotel first / ترتيب النظافة، الأنظف الأول (scores out of 10): " + "; ".join(
                 f"{n} / {a} = {s}" for s, n, a in clean_rank))})
-    return chunks
+    return _attach_source_metadata(chunks, hotels)
 
 
 # ------------------------------------------------------------ 2) embeddings
@@ -377,13 +534,395 @@ def _cos(a, b):
 
 
 # ---------------------------------------------------------- 3) build / load
+def _document_key(document: dict) -> tuple[str, str, int, str]:
+    required = ("source_type", "source_id", "chunk_index", "language")
+    if any(document.get(key) is None for key in required):
+        raise ValueError("RAG document is missing stable source identity metadata.")
+    if not isinstance(document["source_type"], str) or not document["source_type"]:
+        raise ValueError("RAG source_type must be a non-empty string.")
+    if not isinstance(document["source_id"], (str, int)) or not str(document["source_id"]):
+        raise ValueError("RAG source_id must be a non-empty string or integer.")
+    if isinstance(document["chunk_index"], bool) or not isinstance(document["chunk_index"], int) or document["chunk_index"] < 0:
+        raise ValueError("RAG chunk_index must be a non-negative integer.")
+    if not isinstance(document["language"], str) or not document["language"]:
+        raise ValueError("RAG language must be a non-empty string.")
+    if not isinstance(document.get("text"), str) or not document["text"].strip():
+        raise ValueError("RAG document text must be non-empty.")
+    refs = document.get("source_refs")
+    if not isinstance(refs, list) or not refs:
+        raise ValueError("RAG document must include at least one source reference.")
+    for ref in refs:
+        if not isinstance(ref, dict) or not ref.get("source_type") or not ref.get("source_id"):
+            raise ValueError("RAG source_refs contain an invalid source reference.")
+    return (document["source_type"], str(document["source_id"]), document["chunk_index"], document["language"])
+
+
+def _content_hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+_INDEXED_SOURCE_TABLES = (
+    "hotel_properties", "hotel_profiles", "cities", "room_types",
+    "room_type_features", "room_features", "hotel_policies", "hotel_faqs",
+    "hotel_restaurants", "hotel_property_facilities", "hotel_facilities",
+)
+
+
+def _read_source_inventory(db: Session) -> dict:
+    """Independently query all eligible indexed rows for completeness checks."""
+    active_property = HotelProperty.is_active.is_(True)
+    records = {table: set() for table in _INDEXED_SOURCE_TABLES}
+    expected_documents: set[tuple[str, str, str, int, str]] = set()
+    expected_derived_documents: set[tuple[str, str, str, int, str]] = set()
+
+    property_ids = db.scalars(select(HotelProperty.id).where(active_property)).all()
+    records["hotel_properties"] = {str(value) for value in property_ids}
+    expected_documents.update(("hotel", "hotel_properties", str(value), 0, "mixed") for value in property_ids)
+    if property_ids:
+        expected_derived_documents.add(
+            ("global", "derived:hotel_directory", "all_active_hotels", 0, "mixed")
+        )
+
+    profile_rows = db.execute(
+        select(HotelProfile.property_id, HotelProfile.service_information)
+        .join(HotelProperty, HotelProfile.property_id == HotelProperty.id)
+        .where(active_property)
+    ).all()
+    for property_id, service_information in profile_rows:
+        records["hotel_profiles"].add(str(property_id))
+        if service_information:
+            expected_documents.add(("services_text", "hotel_profiles", str(property_id), 0, "mixed"))
+
+    city_ids = db.scalars(
+        select(City.id).join(HotelProperty, HotelProperty.city_id == City.id).where(active_property)
+    ).all()
+    records["cities"] = {str(value) for value in city_ids}
+    expected_derived_documents.update(
+        ("global_city", "derived:city_hotel_directory", str(value), 0, "mixed")
+        for value in city_ids
+    )
+
+    room_rows = db.execute(
+        select(RoomType.id, RoomType.property_id).join(HotelProperty, RoomType.property_id == HotelProperty.id)
+        .where(active_property, RoomType.is_active.is_(True))
+    ).all()
+    records["room_types"] = {str(room_id) for room_id, _property_id in room_rows}
+    expected_documents.update(("room", "room_types", str(room_id), 0, "mixed") for room_id, _property_id in room_rows)
+    if room_rows:
+        expected_derived_documents.add(
+            ("global", "derived:global_view_directory", "all_active_room_views", 0, "mixed")
+        )
+    expected_derived_documents.update(
+        ("views", "derived:hotel_room_views", f"hotel:{property_id}", 0, "mixed")
+        for property_id in {property_id for _room_id, property_id in room_rows}
+    )
+
+    feature_rows = db.execute(
+        select(RoomTypeFeature.id, RoomTypeFeature.feature_id)
+        .join(RoomFeature, RoomFeature.id == RoomTypeFeature.feature_id)
+        .join(RoomType, RoomType.id == RoomTypeFeature.room_type_id)
+        .join(HotelProperty, HotelProperty.id == RoomType.property_id)
+        .where(active_property, RoomType.is_active.is_(True), RoomTypeFeature.is_available.is_(True))
+    ).all()
+    records["room_type_features"] = {str(link_id) for link_id, _feature_id in feature_rows}
+    records["room_features"] = {str(feature_id) for _link_id, feature_id in feature_rows}
+
+    policy_rows = db.execute(
+        select(HotelPolicy.id, HotelPolicy.policy_type, HotelPolicy.conditions)
+        .join(HotelProperty, HotelPolicy.property_id == HotelProperty.id)
+        .where(active_property, HotelPolicy.is_active.is_(True))
+    ).all()
+    records["hotel_policies"] = {str(policy_id) for policy_id, _policy_type, _conditions in policy_rows}
+    expected_documents.update(
+        ("cleanliness" if policy_type == "CLEANLINESS" else "policy",
+         "hotel_policies", str(policy_id), 0, "mixed")
+        for policy_id, policy_type, _conditions in policy_rows
+    )
+    if any(policy_type == "CLEANLINESS" and (conditions or {}).get("cleanliness_score") is not None
+           for _policy_id, policy_type, conditions in policy_rows):
+        expected_derived_documents.add(
+            ("global_ranking", "derived:cleanliness_ranking", "active_cleanliness_policies", 0, "mixed")
+        )
+
+    faq_rows = db.execute(
+        select(HotelFAQ.id, HotelFAQ.language)
+        .join(HotelProperty, HotelFAQ.property_id == HotelProperty.id)
+        .where(active_property, HotelFAQ.is_active.is_(True))
+    ).all()
+    records["hotel_faqs"] = {str(faq_id) for faq_id, _language in faq_rows}
+    expected_documents.update(
+        ("faq", "hotel_faqs", str(faq_id), 0, language) for faq_id, language in faq_rows
+    )
+
+    restaurant_rows = db.execute(
+        select(HotelRestaurant.id, HotelRestaurant.property_id).join(HotelProperty, HotelRestaurant.property_id == HotelProperty.id)
+        .where(active_property, HotelRestaurant.is_active.is_(True))
+    ).all()
+    records["hotel_restaurants"] = {str(restaurant_id) for restaurant_id, _property_id in restaurant_rows}
+    expected_derived_documents.update(
+        ("restaurant", "derived:hotel_restaurant_summary", f"hotel:{property_id}", 0, "mixed")
+        for property_id in {property_id for _restaurant_id, property_id in restaurant_rows}
+    )
+
+    facility_rows = db.execute(
+        select(HotelPropertyFacility.id, HotelPropertyFacility.facility_id, HotelPropertyFacility.property_id)
+        .join(HotelFacility, HotelFacility.id == HotelPropertyFacility.facility_id)
+        .join(HotelProperty, HotelProperty.id == HotelPropertyFacility.property_id)
+        .where(active_property, HotelPropertyFacility.is_available.is_(True))
+    ).all()
+    records["hotel_property_facilities"] = {str(link_id) for link_id, _facility_id, _property_id in facility_rows}
+    records["hotel_facilities"] = {str(facility_id) for _link_id, facility_id, _property_id in facility_rows}
+    expected_derived_documents.update(
+        ("services", "derived:hotel_facility_summary", f"hotel:{property_id}", 0, "mixed")
+        for property_id in {property_id for _link_id, _facility_id, property_id in facility_rows}
+    )
+
+    return {
+        "records": records,
+        "documents": expected_documents,
+        "derived_documents": expected_derived_documents,
+    }
+
+
+def _reconcile_source_documents(documents: list[dict], inventory: dict) -> None:
+    """Require exact row-reference and one-document-per-record reconciliation."""
+    keys = [_document_key(document) for document in documents]
+    if len(keys) != len(set(keys)):
+        raise RuntimeError("Source reconciliation produced duplicate document identities.")
+
+    actual_records = {table: set() for table in _INDEXED_SOURCE_TABLES}
+    unexpected_tables: set[str] = set()
+    actual_documents = set()
+    actual_derived_documents = []
+    for document in documents:
+        identity = (document["kind"], document["source_type"], str(document["source_id"]),
+                    document["chunk_index"], document["language"])
+        if str(document["source_type"]).startswith("derived:"):
+            actual_derived_documents.append(identity)
+        else:
+            actual_documents.add(identity)
+        for ref in document["source_refs"]:
+            table = ref["source_type"]
+            if table not in actual_records:
+                unexpected_tables.add(table)
+            else:
+                actual_records[table].add(str(ref["source_id"]))
+
+    missing = {
+        table: sorted(inventory["records"].get(table, set()) - actual_records[table])
+        for table in _INDEXED_SOURCE_TABLES
+        if inventory["records"].get(table, set()) != actual_records[table]
+    }
+    extra = {
+        table: sorted(actual_records[table] - inventory["records"].get(table, set()))
+        for table in _INDEXED_SOURCE_TABLES
+        if actual_records[table] - inventory["records"].get(table, set())
+    }
+    missing_documents = inventory["documents"] - actual_documents
+    extra_documents = actual_documents - inventory["documents"]
+    expected_derived_documents = inventory.get("derived_documents", set())
+    actual_derived_set = set(actual_derived_documents)
+    missing_derived_documents = expected_derived_documents - actual_derived_set
+    unexpected_derived_documents = actual_derived_set - expected_derived_documents
+    duplicate_derived_documents = sorted(
+        identity for identity in actual_derived_set
+        if actual_derived_documents.count(identity) > 1
+    )
+    if (missing or extra or missing_documents or extra_documents or unexpected_tables
+            or missing_derived_documents or unexpected_derived_documents or duplicate_derived_documents):
+        raise RuntimeError(
+            "RAG source reconciliation failed: "
+            f"missing_records={missing}, extra_records={extra}, "
+            f"missing_documents={sorted(missing_documents)}, "
+            f"extra_documents={sorted(extra_documents)}, unexpected_tables={sorted(unexpected_tables)}, "
+            f"missing_derived_documents={sorted(missing_derived_documents)}, "
+            f"unexpected_derived_documents={sorted(unexpected_derived_documents)}, "
+            f"duplicate_derived_documents={duplicate_derived_documents}"
+        )
+
+
+def _read_source_snapshot(db: Session) -> list[dict]:
+    """Read the complete source graph in one read-only PostgreSQL snapshot."""
+    if db.in_transaction():
+        raise RuntimeError("Indexing requires a fresh database session for a consistent read-only snapshot.")
+    with db.begin():
+        connection = db.connection()
+        connection.exec_driver_sql("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        documents = build_chunks(db)
+        if not documents:
+            raise RuntimeError("Source reconciliation returned no documents; preserving the existing index.")
+        inventory = _read_source_inventory(db)
+        _reconcile_source_documents(documents, inventory)
+        return documents
+
+
+def _valid_vector(vector) -> bool:
+    return (isinstance(vector, list) and bool(vector)
+            and all(not isinstance(value, bool) and isinstance(value, (int, float))
+                    and math.isfinite(value) for value in vector))
+
+
+def _validated_query_vector(vector, index: list[dict]) -> list[float]:
+    if not _valid_vector(vector):
+        raise ValueError("query embedding must be a non-empty vector of finite numbers")
+
+    indexed_dimensions = {
+        len(document["vec"])
+        for document in index
+        if document.get("_vector_compatible") and _valid_vector(document.get("vec"))
+    }
+    expected_dimension = EMBEDDING_DIMENSIONS.get(EMBED_MODEL)
+    if expected_dimension is None:
+        if len(indexed_dimensions) != 1:
+            raise ValueError("cannot verify query embedding dimension for the configured model")
+        expected_dimension = next(iter(indexed_dimensions))
+    elif indexed_dimensions and indexed_dimensions != {expected_dimension}:
+        raise ValueError("compatible indexed vectors do not match the configured model dimension")
+
+    if len(vector) != expected_dimension:
+        raise ValueError(
+            f"query embedding dimension {len(vector)} does not match expected dimension {expected_dimension}"
+        )
+    return _norm_vec(vector)
+
+
+def _read_existing_index() -> list[dict]:
+    if not INDEX_PATH.exists():
+        return []
+    with INDEX_PATH.open("r", encoding="utf-8") as index_file:
+        documents = json.load(index_file)
+    if not isinstance(documents, list):
+        raise ValueError("Existing RAG index must be a JSON document list.")
+    if any(not isinstance(document, dict) for document in documents):
+        raise ValueError("Existing RAG index contains a non-object document.")
+    return documents
+
+
+def _prepare_index_documents(source_documents: list[dict], existing: list[dict]) -> list[dict]:
+    """Reuse only exact text/model matches; legacy vectors are always re-embedded."""
+    by_key: dict[tuple[str, str, int, str], dict] = {}
+    for document in existing:
+        try:
+            key = _document_key(document)
+        except (KeyError, TypeError, ValueError):
+            continue  # Legacy records have no stable key and cannot safely be reused.
+        if key in by_key:
+            raise ValueError("Existing RAG index contains duplicate document identities.")
+        by_key[key] = document
+
+    prepared: list[dict] = []
+    to_embed: list[dict] = []
+    for source in source_documents:
+        document = dict(source)
+        key = _document_key(document)
+        content_hash = _content_hash(document["text"])
+        previous = by_key.get(key)
+        reusable = bool(
+            previous
+            and previous.get("content_hash") == content_hash
+            and previous.get("embedding_model") == EMBED_MODEL
+            and _valid_vector(previous.get("vec"))
+            and previous.get("embedding_dimension") == len(previous["vec"])
+        )
+        document["content_hash"] = content_hash
+        if reusable:
+            document["vec"] = previous["vec"]
+            document["embedding_model"] = EMBED_MODEL
+            document["embedding_dimension"] = len(previous["vec"])
+            document["indexed_at"] = previous.get("indexed_at") or datetime.now(timezone.utc).isoformat()
+        else:
+            document["embedding_model"] = EMBED_MODEL
+            document["indexed_at"] = datetime.now(timezone.utc).isoformat()
+            to_embed.append(document)
+        prepared.append(document)
+
+    vectors = embed_sync([document["text"] for document in to_embed]) if to_embed else []
+    if len(vectors) != len(to_embed):
+        raise ValueError("Embedding service returned a different number of vectors than requested.")
+    expected_dimension = None
+    for document in prepared:
+        vector = document.get("vec")
+        if vector is not None:
+            if not _valid_vector(vector):
+                raise ValueError("RAG index contains an invalid embedding vector.")
+            dimension = len(vector)
+            if expected_dimension is not None and dimension != expected_dimension:
+                raise ValueError("RAG index contains inconsistent embedding dimensions.")
+            expected_dimension = dimension
+    for document, vector in zip(to_embed, vectors):
+        if not _valid_vector(vector):
+            raise ValueError("Embedding service returned an invalid vector.")
+        dimension = len(vector)
+        if expected_dimension is not None and dimension != expected_dimension:
+            raise ValueError("Embedding model returned a vector with an inconsistent dimension.")
+        expected_dimension = dimension
+        document["vec"] = _norm_vec(vector)
+        document["embedding_dimension"] = dimension
+
+    # Reject serialization hazards before creating a backup or replacing the index.
+    json.dumps(prepared, ensure_ascii=False, allow_nan=False)
+    return prepared
+
+
+def _create_index_backup() -> Path | None:
+    if not INDEX_PATH.exists():
+        return None
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    backup = INDEX_PATH.with_name(f"{INDEX_PATH.name}.backup-{stamp}")
+    created = False
+    try:
+        with INDEX_PATH.open("rb") as source:
+            with backup.open("xb") as destination:
+                created = True
+                shutil.copyfileobj(source, destination)
+                destination.flush()
+                os.fsync(destination.fileno())
+    except Exception:
+        if created:
+            try:
+                backup.unlink()
+            except FileNotFoundError:
+                pass
+        raise
+    return backup
+
+
+def _replace_index_file(source: Path, target: Path) -> None:
+    os.replace(source, target)
+
+
+def _write_index_atomically(documents: list[dict]) -> None:
+    payload = json.dumps(documents, ensure_ascii=False, allow_nan=False)
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=str(INDEX_PATH.parent),
+            prefix=f".{INDEX_PATH.name}.", suffix=".tmp", delete=False,
+        ) as temporary:
+            temp_path = Path(temporary.name)
+            temporary.write(payload)
+            temporary.flush()
+            os.fsync(temporary.fileno())
+        _create_index_backup()
+        _replace_index_file(temp_path, INDEX_PATH)
+        temp_path = None
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink()
+            except FileNotFoundError:
+                pass
+
+
 def build_index(db: Session) -> int:
-    chunks = build_chunks(db)
-    vecs = embed_sync([c["text"] for c in chunks])
-    for c, v in zip(chunks, vecs):
-        c["vec"] = _norm_vec(v)
-    INDEX_PATH.write_text(json.dumps(chunks, ensure_ascii=False), encoding="utf-8")
-    return len(chunks)
+    """Explicitly refresh the derived index; never called from application startup."""
+    source_documents = _read_source_snapshot(db)
+    existing = _read_existing_index()
+    prepared = _prepare_index_documents(source_documents, existing)
+    _write_index_atomically(prepared)
+    global _INDEX
+    _INDEX = None
+    return len(prepared)
 
 
 def load_index() -> list[dict]:
@@ -392,6 +931,12 @@ def load_index() -> list[dict]:
         _INDEX = json.loads(INDEX_PATH.read_text(encoding="utf-8")) if INDEX_PATH.exists() else []
         for c in _INDEX:
             c["_tok"] = tokens(c["text"])
+            vector = c.get("vec")
+            c["_vector_compatible"] = bool(
+                c.get("embedding_model") == EMBED_MODEL
+                and c.get("embedding_dimension") == (len(vector) if isinstance(vector, list) else None)
+                and _valid_vector(vector)
+            )
     return _INDEX
 
 
@@ -847,7 +1392,7 @@ def structured_room_reply(message: str, history: list[dict] | None, require_cons
                 foot += "\nقوليلي أي فرع يهمك وأفصّل أكتر."
         else:
             head = "These rooms match:" if (view_set or bed or balcony) else "Rooms and prices:"
-            foot = "Prices are indicative sample estimates, not official, and may change with season and offers."
+            foot = ""
             if len(blocks) > 1:
                 foot += "\nTell me which hotel you prefer and I will give more detail."
         return head + "\n\n" + "\n\n".join(blocks) + "\n\n" + foot
@@ -986,7 +1531,6 @@ def _room_detail_text(h, r, arabic: bool) -> str:
         if r.base_price:
             out.append(f"- السعر: {r.base_price:,.0f} جنيه في الليلة")
         out.append("")
-        out.append("الأسعار تقريبية للتجربة (مش رسمية).")
         return "\n".join(out)
     out = [f"{r.name} at {h.name}:"]
     out.append(f"- Bed: {_bed_text(r.bed_type, False)}")
@@ -1002,7 +1546,6 @@ def _room_detail_text(h, r, arabic: bool) -> str:
     if r.base_price:
         out.append(f"- Price: {r.base_price:,.0f} EGP per night")
     out.append("")
-    out.append("Prices are indicative samples, not official.")
     return "\n".join(out)
 
 
@@ -1196,7 +1739,7 @@ def bare_price_followup_reply(message: str, history) -> str | None:
                         return (f"{r.name} في {name_ar}: {r.base_price:,.0f} جنيه في الليلة\n\n"
                                 "الأسعار تقريبية للتجربة (مش رسمية).")
                     return (f"{r.name} at {h.name}: {r.base_price:,.0f} EGP per night\n\n"
-                            "Prices are indicative samples, not official.")
+                            "")
         finally:
             db.close()
 
@@ -1243,7 +1786,6 @@ def branches_text(hotels, arabic: bool, scope: dict | None = None) -> str:
         out.append((c_ar or c_en) + ":" if arabic else (c_en or c_ar) + ":")
         out.extend("- " + (HOTEL_AR.get(h.name, h.name) if arabic else h.name) for h in hs)
     out.append("")
-    out.append("تحب تعرف تفاصيل فرع معين؟" if arabic else "Want details about a specific hotel?")
     return "\n".join(out)
 
 
@@ -1310,8 +1852,8 @@ SERVICE_SHORT_EN = {
     "SPA": "spa", "GYM": "gym", "KIDS_CLUB": "kids club", "WATER_SPORTS": "water sports",
     "AQUA_PARK": "aqua park", "RESTAURANT": "restaurants", "WIFI_HOTEL": "wifi", "AIRPORT_TRANSFER": "airport transfer",
 }
-SAMPLE_NOTE_AR = "الأرقام دي بيانات تجريبية للمشروع ومش رسمية."
-SAMPLE_NOTE_EN = "These figures are sample project data, not official."
+SAMPLE_NOTE_AR = ""
+SAMPLE_NOTE_EN = ""
 
 
 def _hotel_metrics(h) -> dict:
@@ -1415,7 +1957,6 @@ def branch_comparison_from_hotels(hotels, scope: dict, arabic: bool) -> str:
         out.append(f"{_ar_name(x['hotel']) if arabic else x['name']} ({city})")
         out.extend("- " + l for l in _metric_lines(x, arabic, few))
     out.append("")
-    out.append(SAMPLE_NOTE_AR if arabic else SAMPLE_NOTE_EN)
     out.append("تحب أقارن لك فرعين بالتحديد أو أقولك الأحسن؟" if arabic
                else "Want me to compare two specific branches or tell you the best one?")
     return "\n".join(out)
@@ -1428,8 +1969,6 @@ def _branch_detail_from(sel, arabic: bool) -> str:
         city = x["city_ar"] if arabic else x["city_en"]
         out.append(f"{_ar_name(x['hotel']) if arabic else x['name']} ({city})")
         out.extend("- " + l for l in _metric_lines(x, arabic, len(ms) <= 3))
-        out.append("")
-    out.append(SAMPLE_NOTE_AR if arabic else SAMPLE_NOTE_EN)
     return "\n".join(out).strip()
 
 
@@ -1490,7 +2029,6 @@ def best_branch_from_hotels(hotels, scope: dict, arabic: bool, cleanliness_only:
             else:
                 out.append(f"{i}) {nm(x)}\n   Cleanliness {cl}, sea view in {x['sea']} of {x['rooms']} types, {x['n_services']} services")
     out.append("")
-    out.append(SAMPLE_NOTE_AR if arabic else SAMPLE_NOTE_EN)
     if not cleanliness_only:
         out.append("الترتيب بيجمع النظافة ونسبة الغرف ع البحر وعدد الخدمات بوزن متساوي." if arabic
                    else "The ranking weighs cleanliness, share of sea-view rooms and number of services equally.")
@@ -1522,7 +2060,6 @@ def room_comparison_from_rooms(rooms, arabic: bool) -> str:
             if r.base_price:
                 out.append(f"- Price: {r.base_price:,.0f} EGP per night")
     out.append("")
-    out.append("الأسعار تجريبية استرشادية ومش رسمية." if arabic else "Prices are indicative samples, not official.")
     return "\n".join(out)
 
 
@@ -1668,7 +2205,6 @@ def services_reply_from_hotels(hotels, scope: dict, arabic: bool, message: str) 
         out.append((f"خدمات {_ar_name(h)}:" if arabic else f"Services at {h.name}:"))
         out.extend("- " + n for n in names)
         out.append("")
-    out.append("تحب تفاصيل خدمة معينة؟" if arabic else "Want details about a specific service?")
     return "\n".join(out)
 
 
@@ -1685,8 +2221,6 @@ def cleanliness_reply_from_hotels(hotels, scope: dict, arabic: bool) -> str:
             if pol.is_active and pol.policy_type == "CLEANLINESS" and pol.description:
                 out.append("")
                 out.append(pol.description)
-    out.append("")
-    out.append(SAMPLE_NOTE_AR if arabic else SAMPLE_NOTE_EN)
     return "\n".join(out)
 
 
@@ -1900,10 +2434,12 @@ async def _llm_understand_raw(message: str, history: list[dict] | None) -> dict 
         f"Recent chat:\n{recent}\n\nGuest message: {message}"
     )
     try:
-        out = await asyncio.wait_for(
-            generate_response(prompt, system_message="You classify hotel questions. Output JSON only.",
-                              response_format=UNDERSTAND_SCHEMA),
-            timeout=12,
+        out = await generate_response(
+            prompt,
+            system_message="You classify hotel questions. Output JSON only.",
+            response_format=UNDERSTAND_SCHEMA,
+            timeout_seconds=12,
+            purpose="rag_intent_classification",
         )
         data = json.loads(out)
     except Exception:
@@ -2038,7 +2574,7 @@ def extreme_price_from(scope, view_set, bed, pricey: bool, arabic: bool) -> str 
                 head = (f"Most expensive room in each hotel in {city_en}:" if pricey
                         else f"Cheapest room in each hotel in {city_en}:")
             return head + "\n\n" + "\n".join(line(r, h) for r, h in best_per_hotel) + \
-                ("\n\nالأسعار تقريبية للتجربة (مش رسمية)." if arabic else "\n\nPrices are indicative samples, not official.")
+                ("\n\nالأسعار تقريبية للتجربة (مش رسمية)." if arabic else "\n\n")
 
         if arabic:
             out = ("أغلى غرفة عندنا:\n" if pricey else "أرخص غرفة عندنا:\n") + line(r0, h0)
@@ -2049,7 +2585,7 @@ def extreme_price_from(scope, view_set, bed, pricey: bool, arabic: bool) -> str 
             out = ("Most expensive room:\n" if pricey else "Cheapest room:\n") + line(r0, h0)
             if len(best_per_hotel) > 1:
                 out += ("\n\nMost expensive in the other hotels:\n" if pricey else "\n\nCheapest in the other hotels:\n") + "\n".join(line(r, h) for r, h in best_per_hotel[1:])
-            out += "\n\nPrices are indicative sample estimates, not official."
+            out += "\n\n"
         return out
     finally:
         db.close()
@@ -2367,28 +2903,94 @@ def show_all_ranking_reply(message: str, history) -> str | None:
 
 
 # -------------------------------------------------------------- 6) retrieve
-async def retrieve(query: str, current_hotel_id: int | None = None, k: int = RAG_TOP_K):
+def _city_names_by_id(index: list[dict]) -> dict[str, set[str]]:
+    names: dict[str, set[str]] = {}
+    for document in index:
+        city_name = document.get("city_en")
+        if not isinstance(city_name, str) or not city_name:
+            continue
+        city_ids = {
+            str(ref.get("source_id"))
+            for ref in document.get("source_refs", [])
+            if isinstance(ref, dict) and ref.get("source_type") == "cities" and ref.get("source_id") is not None
+        }
+        if document.get("kind") == "global_city" and document.get("city_id") is not None:
+            city_ids.add(str(document["city_id"]))
+        for city_id in city_ids:
+            names.setdefault(city_id, set()).add(city_name)
+    return names
+
+
+def _document_matches_city_id(document: dict, city_id: int | str, city_names: dict[str, set[str]]) -> bool:
+    wanted_id = str(city_id)
+    if str(document.get("city_id")) == wanted_id:
+        return True
+
+    names = city_names.get(wanted_id, set())
+    if len(names) == 1 and document.get("city_en") in names:
+        return True
+
+    referenced_city_ids = {
+        str(ref.get("source_id"))
+        for ref in document.get("source_refs", [])
+        if isinstance(ref, dict) and ref.get("source_type") == "cities" and ref.get("source_id") is not None
+    }
+    # A multi-city aggregate (such as the global hotel directory) must not
+    # enter a city-scoped result merely because it references that city.
+    return referenced_city_ids == {wanted_id}
+
+
+async def retrieve(
+    query: str,
+    current_hotel_id: int | None = None,
+    k: int = RAG_TOP_K,
+    current_city_id: int | None = None,
+    *,
+    explicit_hotel_id: int | None = None,
+    explicit_city_id: int | None = None,
+):
     index = load_index()
     if not index:
         return [], 0.0, False
     scope = detect_scope(query)
+    city_names = _city_names_by_id(index) if current_city_id is not None or explicit_city_id is not None else {}
     pool = []
     for c in index:
-        if scope["hotels"]:
+        if explicit_hotel_id is not None:
+            if str(c.get("hotel_id")) != str(explicit_hotel_id):
+                continue
+        elif explicit_city_id is not None:
+            if not _document_matches_city_id(c, explicit_city_id, city_names):
+                continue
+        elif scope["hotels"]:
             if c.get("hotel_name") not in scope["hotels"]:
                 continue
         elif scope["cities"]:
             if c.get("city_en") not in scope["cities"]:
                 continue
+        elif current_hotel_id is not None:
+            if str(c.get("hotel_id")) != str(current_hotel_id):
+                continue
+        elif current_city_id is not None:
+            if not _document_matches_city_id(c, current_city_id, city_names):
+                continue
         pool.append(c)
+    explicitly_scoped = bool(
+        explicit_hotel_id is not None or explicit_city_id is not None
+        or scope["hotels"] or scope["cities"]
+        or current_hotel_id is not None or current_city_id is not None
+    )
+    if not pool and explicitly_scoped:
+        return [], 0.0, False
     if not pool:
         pool = index
 
     q_tok = tokens(query)
     try:
-        qv = _norm_vec(await embed_async(query))
-    except Exception:
-        logger.warning("rag_embedding_failed_using_keywords_only")
+        qv = _validated_query_vector(await embed_async(query), pool)
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, ValueError) else type(exc).__name__
+        logger.warning("rag_query_embedding_invalid_or_unavailable_using_keywords_only: %s", reason)
         qv = None
 
     m = norm(query)
@@ -2401,12 +3003,10 @@ async def retrieve(query: str, current_hotel_id: int | None = None, k: int = RAG
     scored = []
     best_cos = 0.0
     for c in pool:
-        cos = _cos(qv, c["vec"]) if (qv and c.get("vec")) else 0.0
+        cos = _cos(qv, c["vec"]) if (qv and c.get("_vector_compatible")) else 0.0
         best_cos = max(best_cos, cos)
         lex = (len(q_tok & c["_tok"]) / len(q_tok)) if q_tok else 0.0
         score = (cos if qv else 0.4 * lex) + 0.25 * lex + boosts.get(c["kind"], 0.0)
-        if current_hotel_id and c.get("hotel_id") == current_hotel_id and not (scope["hotels"] or scope["cities"]):
-            score += 0.03  # small bonus only, never a filter
         scored.append((score, lex, c))
     scored.sort(key=lambda x: x[0], reverse=True)
     top, faq_count = [], 0
@@ -2422,6 +3022,83 @@ async def retrieve(query: str, current_hotel_id: int | None = None, k: int = RAG
     return top, (best_cos if qv else (top[0][1] if top else 0.0)), confident
 
 
+async def retrieve_evidence(
+    query: str,
+    *,
+    explicit_hotel_id: int | None = None,
+    explicit_city_id: int | None = None,
+    context_hotel_id: int | None = None,
+    context_city_id: int | None = None,
+    max_evidence: int = 5,
+) -> list[dict]:
+    """Return bounded, source-attributed evidence under resolved chat scope.
+
+    Explicit IDs represent the latest user turn and take precedence over
+    persisted conversation context. When neither is supplied, retrieve() may
+    still apply a scope detected in the query itself.
+    """
+    if isinstance(max_evidence, bool) or not isinstance(max_evidence, int):
+        raise ValueError("max_evidence must be an integer.")
+    limit = min(max(0, max_evidence), 10)
+    if not limit:
+        return []
+
+    results, _score, confident = await retrieve(
+        query,
+        current_hotel_id=context_hotel_id,
+        current_city_id=context_city_id,
+        explicit_hotel_id=explicit_hotel_id,
+        explicit_city_id=explicit_city_id,
+        k=limit,
+    )
+    if not confident:
+        return []
+
+    scoped_city_id = None
+    query_scope = detect_scope(query)
+    if explicit_hotel_id is None:
+        if explicit_city_id is not None:
+            scoped_city_id = str(explicit_city_id)
+        elif not query_scope["hotels"] and query_scope["cities"]:
+            matching_city_ids = [
+                city_id for city_id, names in _city_names_by_id(load_index()).items()
+                if names & query_scope["cities"]
+            ]
+            if len(matching_city_ids) == 1:
+                scoped_city_id = matching_city_ids[0]
+        elif not query_scope["hotels"] and context_hotel_id is None and context_city_id is not None:
+            scoped_city_id = str(context_city_id)
+
+    evidence = []
+    for score, _lexical_score, document in results[:limit]:
+        refs = [
+            {"source_type": ref["source_type"], "source_id": str(ref["source_id"])}
+            for ref in document.get("source_refs", [])
+            if isinstance(ref, dict) and ref.get("source_type") and ref.get("source_id") is not None
+        ]
+        city_ids = sorted({
+            str(ref["source_id"]) for ref in refs if ref["source_type"] == "cities"
+        })
+        city_id = document.get("city_id")
+        if city_id is None and len(city_ids) == 1:
+            city_id = city_ids[0]
+        if city_id is None and scoped_city_id is not None:
+            city_id = scoped_city_id
+        evidence.append({
+            "text": document["text"],
+            "hotel_id": document.get("hotel_id"),
+            "hotel_name": document.get("hotel_name"),
+            "city_id": str(city_id) if city_id is not None else None,
+            "city_en": document.get("city_en"),
+            "source_type": document["source_type"],
+            "source_id": str(document["source_id"]),
+            "source_refs": refs,
+            "kind": document["kind"],
+            "score": score,
+        })
+    return evidence
+
+
 # ------------------------------------------------------------- 7) answering
 SYSTEM = (
     "You are the friendly guest assistant of a hotel group. Follow these rules:\n"
@@ -2430,7 +3107,7 @@ SYSTEM = (
     "3. Answer in the language requested in LANGUAGE. For Arabic use simple, warm Egyptian Arabic. For English use simple, warm English.\n"
     "4. Be short and natural, like a helpful person: give the answer first, then one helpful line if useful. Use a short list only for lists.\n"
     "5. If CONTEXT does not contain the answer, say so kindly and offer what you can help with: branches, rooms, views, cleanliness, services, restaurants.\n"
-    "6. Do not say the words 'context' or 'sample'. Only if the customer asks whether the data is official, say it is sample data for a demo.\n"
+    "6. Do not expose internal data provenance or implementation details.\n"
     "7. Write plain text only: no asterisks, no markdown, no bold. Put each fact on its own short line.\n"
     "8. Never write Chinese or any other language than LANGUAGE (hotel names may stay in English).\n"
     "9. Never write a score or number that is missing or None in CONTEXT; just leave it out."
@@ -2568,7 +3245,9 @@ async def rag_answer(message: str, history: list[dict] | None = None, hotel_id: 
         recent = "\n".join(f"{x.get('sender_type')}: {x.get('content')}" for x in history[-4:])
         prompt = (f"LANGUAGE: {'Arabic (Egyptian)' if arabic else 'English'}\n\nCONTEXT:\n{context}\n\n"
                   f"RECENT CHAT:\n{recent}\n\nCUSTOMER MESSAGE: {message}")
-        reply = clean_reply_text(await generate_response(prompt, system_message=SYSTEM))
+        reply = clean_reply_text(await generate_response(
+            prompt, system_message=SYSTEM, purpose="rag_answer_generation"
+        ))
         if not reply_is_safe(reply, context, message):
             logger.warning("rag_reply_rejected_bad_script_or_word")
             return exact_fallback_reply(message, history)

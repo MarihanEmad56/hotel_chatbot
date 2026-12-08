@@ -21,6 +21,11 @@ from app.database.models.hotel_contact import HotelContact
 from app.database.models.hotel_restaurant import HotelRestaurant
 from app.database.models.hotel_policy import HotelPolicy
 from app.database.models.hotel_faq import HotelFAQ
+from app.database.models.hotel_airport import HotelAirport, HotelTransferOption
+from app.database.models.hotel_meal_plan import HotelMealPlan
+from app.database.models.meal_plan_type import MealPlanType
+from app.database.models.hotel_meal_offering import HotelMealOffering
+from app.database.models.hotel_room import HotelRoom
 
 
 __all__ = [
@@ -46,4 +51,10 @@ __all__ = [
     "HotelRestaurant",
     "HotelPolicy",
     "HotelFAQ",
+    "HotelAirport",
+    "HotelTransferOption",
+    "HotelMealPlan",
+    "MealPlanType",
+    "HotelMealOffering",
+    "HotelRoom",
 ]

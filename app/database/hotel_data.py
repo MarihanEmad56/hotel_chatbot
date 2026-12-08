@@ -1,6 +1,6 @@
 """ALL hotel data for the chatbot in ONE file. Edit THIS file, then run:
 
-    python -m app.database.load_hotel_data
+    python -m app.database.load_all_hotel_data
 
 (then:  python build_rag_index.py)
 
@@ -12,10 +12,13 @@ How to use it with real hotel data
 - "cleanliness_score" is out of 10. Put None if you do not have it.
 - "faqs": (language "en" or "ar", category, question, answer). Add or remove lines freely.
 - "services": codes must exist in FACILITIES (add a new code there first).
-- Room PRICES are not in this file. They stay in the rate plans created by seed.py / sample_seed.py.
+- Room PRICES are not in this file. They stay in the rate plans below.
 
 All values below are SAMPLE data made for the project, NOT official Rixos information.
 """
+from datetime import time
+from decimal import Decimal
+
 FACILITIES = {'PRIVATE_BEACH': {'name': 'Private Beach',
                    'name_ar': 'شاطئ خاص',
                    'category': 'Beach',
@@ -7802,3 +7805,987 @@ ROOM_EXTRA = {('Club Privé by Rixos Sharm El Sheikh', 'Accessible One Bedroom V
                                                                          'BATHTUB',
                                                                          'RAINSHOWER'],
                                                            'room_rating': 8.9}}
+
+# Centralized data moved from app/database/seed.py.
+cities_data = [
+    ("الإسكندرية", "Alexandria"),
+    ("العلمين", "Alamein"),
+    ("العلمين الجديدة", "New Alamein"),
+    ("شرم الشيخ", "Sharm El Sheikh"),
+    ("الغردقة", "Hurghada"),
+]
+properties_data = [
+
+    {
+        "name": "Rixos Montaza Alexandria",
+        "city": "Alexandria",
+        "address": (
+            "Montaza, Alexandria, El Montaza Palace Gardens, "
+            "Alexandria Governorate, 21919, Egypt"
+        ),
+        "latitude": Decimal("31.2870090"),
+        "longitude": Decimal("30.0213790"),
+        "google_maps_url": (
+            "https://www.google.com/maps/search/?api=1"
+            "&query=31.2870090,30.0213790"
+        ),
+        "phone": "+20 17888",
+        "email": "rixos.montazaalexandria@accor.com",
+    },
+
+    {
+        "name": "Rixos Premium Alamein",
+        "city": "New Alamein",
+        "address": (
+            "Kilo 107 North Coastal Road, "
+            "New City Alamein, 51718, Egypt"
+        ),
+        "latitude": Decimal("30.8563296"),
+        "longitude": Decimal("28.9520377"),
+        "google_maps_url": (
+            "https://www.google.com/maps/search/?api=1"
+            "&query=30.8563296,28.9520377"
+        ),
+        "phone": "+20 11 11171305",
+        "email": "rixos.premiumalamein@accor.com",
+    },
+
+    {
+        "name": "Rixos Premium Seagate",
+        "city": "Sharm El Sheikh",
+        "address": (
+            "South Sinai, Nabq Bay, "
+            "46628 Sharm El Sheikh, Egypt"
+        ),
+        "latitude": Decimal("28.0382366483"),
+        "longitude": Decimal("34.4313179836"),
+        "google_maps_url": (
+            "https://www.google.com/maps/search/?api=1"
+            "&query=28.0382366483,34.4313179836"
+        ),
+        "phone": "+20 69 3710130",
+        "email": "rixos.premiumseagate@accor.com",
+    },
+
+    {
+        "name": "Rixos Premium Magawish Suites & Villas",
+        "city": "Hurghada",
+        "address": (
+            "Safaga Road Km 12, Hurghada, "
+            "Red Sea, 84517, Egypt"
+        ),
+        "latitude": Decimal("27.1466395"),
+        "longitude": Decimal("33.8299530"),
+        "google_maps_url": (
+            "https://www.google.com/maps/search/?api=1"
+            "&query=27.1466395,33.8299530"
+        ),
+        "phone": "+20 11 03250000",
+        "email": "rixos.premiummagawish@accor.com",
+    },
+
+    {
+        "name": "Rixos Radamis Sharm El Sheikh",
+        "city": "Sharm El Sheikh",
+        "address": (
+            "Nabq Bay, 46619 Sharm El Sheikh, "
+            "South Sinai, Egypt"
+        ),
+        "latitude": Decimal("28.0073922"),
+        "longitude": Decimal("34.4275792"),
+        "google_maps_url": (
+            "https://www.google.com/maps/search/?api=1"
+            "&query=28.0073922,34.4275792"
+        ),
+        "phone": "+20 69 3710077",
+        "email": "rixos.radamis@accor.com",
+    },
+
+    {
+        "name": "Rixos Sharm El Sheikh",
+        "city": "Sharm El Sheikh",
+        "address": (
+            "South Sinai, Nabq Bay, "
+            "46628 Sharm El Sheikh, Egypt"
+        ),
+        "latitude": Decimal("28.0296300"),
+        "longitude": Decimal("34.4380500"),
+        "google_maps_url": (
+            "https://www.google.com/maps/search/?api=1"
+            "&query=28.0296300,34.4380500"
+        ),
+        "phone": "+20 69 3710210",
+        "email": "rixos.sharmelsheikh@accor.com",
+    },
+
+    {
+        "name": "Club Privé by Rixos Sharm El Sheikh",
+        "city": "Sharm El Sheikh",
+        "address": (
+            "Nabq Bay, 41669 Sharm El Sheikh, "
+            "South Sinai, Egypt"
+        ),
+        "latitude": Decimal("28.0072645"),
+        "longitude": Decimal("34.4275720"),
+        "google_maps_url": (
+            "https://www.google.com/maps/search/?api=1"
+            "&query=28.0072645,34.4275720"
+        ),
+        "phone": "+20 69 3710077",
+        "email": "rixos.radamis@accor.com",
+    },
+
+    {
+        "name": "Rixos Alamein",
+        "city": "Alamein",
+        "address": None,
+        "latitude": None,
+        "longitude": None,
+        "google_maps_url": None,
+        "phone": None,
+        "email": None,
+    },
+]
+room_types_data = {
+
+    "Rixos Montaza Alexandria": [
+        "Club Superior Room",
+        "Deluxe Room Park View (Nariman)",
+        "Deluxe Room Sea View (Nariman)",
+        "Premium Room Beach Access",
+        "King Fouad Premium Room Sea View",
+        "Deluxe Suite Park View",
+        "Deluxe Suite Sea View",
+        "Family Duplex Suite",
+        "Salamlek Palace Grand Suite",
+        "Salamlek Palace Royal Suite",
+        "One Bedroom Bungalow",
+        "Two Bedroom Bungalow",
+        "Three Bedroom Bungalow",
+    ],
+
+    "Rixos Premium Alamein": [
+        "Deluxe Room King Bed",
+        "Deluxe Room Twin Beds",
+        "Premium Room Panoramic View",
+        "Club Superior Room",
+        "Chalet Beach Front",
+        "Junior Suite",
+        "Deluxe Suite",
+        "Premium Suite Panoramic View",
+        "Family Suite",
+        "Presidential Suite",
+        "Royal Suite",
+        "Club Junior Suite",
+        "One Bedroom Suite",
+        "Two Bedroom Suite",
+        "Studio",
+    ],
+
+    "Rixos Premium Seagate": [
+        "Superior Room (DEMO)",
+        "Deluxe Room (DEMO)",
+        "Premium Room (DEMO)",
+        "Family Room (DEMO)",
+        "Suite (DEMO)",
+    ],
+
+    "Rixos Premium Magawish Suites & Villas": [
+        "Deluxe Room Garden View King Bed",
+        "Deluxe Room Garden View Twin Bed",
+        "Suite King Bed",
+        "Suite Twin Beds",
+        "Lagoon Deluxe Suite",
+        "Lagoon Swim-up Suite",
+        "Superior Suite",
+        "Executive Family Suite",
+        "Pool Villa",
+        "Royal Villa",
+    ],
+
+    "Rixos Radamis Sharm El Sheikh": [
+        "Superior Room Tirana",
+        "Family Room Tirana",
+        "Junior Suite Tirana",
+        "Superior Room Blue Planet",
+        "Family Room Blue Planet",
+        "Junior Suite Blue Planet",
+        "Senior Suite Blue Planet",
+        "2 Bedroom Deluxe Suite",
+        "Superior Room Beach Side",
+        "Deluxe Room Beach Side",
+        "Premium Room Beach Side",
+        "Junior Suite Beach Side",
+        "Senior Suite Beach Side",
+        "Executive Suite Beach Side",
+        "Queen Suite Beach Side",
+        "Presidential Suite Beach Side",
+        "Royal Suite Beach Side",
+    ],
+
+    "Rixos Sharm El Sheikh": [
+        "Standard Room (DEMO)",
+        "Deluxe Room (DEMO)",
+        "Premium Room (DEMO)",
+        "Suite (DEMO)",
+    ],
+
+    "Club Privé by Rixos Sharm El Sheikh": [
+        "Private Villa (DEMO)",
+        "One Bedroom Villa (DEMO)",
+        "Two Bedroom Villa (DEMO)",
+        "Three Bedroom Villa (DEMO)",
+    ],
+
+    "Rixos Alamein": [
+        "Standard Room (DEMO)",
+        "Deluxe Room (DEMO)",
+        "Sea View Room (DEMO)",
+        "Suite (DEMO)",
+    ],
+}
+features_data = [
+
+    {
+        "name": "Wi-Fi",
+        "code": "WIFI",
+        "description": "Wireless internet access.",
+    },
+
+    {
+        "name": "Mini Bar",
+        "code": "MINI_BAR",
+        "description": "Mini bar available inside the room.",
+    },
+
+    {
+        "name": "Jacuzzi",
+        "code": "JACUZZI",
+        "description": "Jacuzzi available in the room.",
+    },
+
+    {
+        "name": "Private Pool",
+        "code": "PRIVATE_POOL",
+        "description": "Private swimming pool.",
+    },
+
+    {
+        "name": "Beach Access",
+        "code": "BEACH_ACCESS",
+        "description": "Direct or designated beach access.",
+    },
+
+    {
+        "name": "Beach Front",
+        "code": "BEACH_FRONT",
+        "description": "Room or accommodation located directly by the beach.",
+    },
+
+    {
+        "name": "Swim-up Access",
+        "code": "SWIM_UP",
+        "description": "Direct access from the accommodation to a swimming pool.",
+    },
+
+    {
+        "name": "Kitchenette",
+        "code": "KITCHENETTE",
+        "description": "Small kitchen area inside the accommodation.",
+    },
+
+    {
+        "name": "Living Area",
+        "code": "LIVING_AREA",
+        "description": "Separate or designated living area.",
+    },
+
+    {
+        "name": "Dining Area",
+        "code": "DINING_AREA",
+        "description": "Dedicated dining area.",
+    },
+
+    {
+        "name": "Washing Machine",
+        "code": "WASHING_MACHINE",
+        "description": "Washing machine available inside the accommodation.",
+    },
+
+    {
+        "name": "Coffee Machine",
+        "code": "COFFEE_MACHINE",
+        "description": "Coffee machine available inside the accommodation.",
+    },
+]
+room_feature_mapping = {
+    "Premium Room Beach Access": [
+        "BEACH_ACCESS",
+    ],
+
+    "Chalet Beach Front": [
+        "BEACH_FRONT",
+    ],
+
+    "Lagoon Swim-up Suite": [
+        "SWIM_UP",
+    ],
+}
+facilities_data = [
+
+    {
+        "name": "Private Beach",
+        "code": "PRIVATE_BEACH",
+        "description": "Private beach facility.",
+    },
+
+    {
+        "name": "Swimming Pool",
+        "code": "SWIMMING_POOL",
+        "description": "Swimming pool facility.",
+    },
+
+    {
+        "name": "Restaurant",
+        "code": "RESTAURANT",
+        "description": "Restaurant facility.",
+    },
+
+    {
+        "name": "Spa",
+        "code": "SPA",
+        "description": "Spa and wellness facility.",
+    },
+
+    {
+        "name": "Gym",
+        "code": "GYM",
+        "description": "Fitness center facility.",
+    },
+
+    {
+        "name": "Kids Club",
+        "code": "KIDS_CLUB",
+        "description": "Children's club and activities.",
+    },
+
+    {
+        "name": "Water Sports",
+        "code": "WATER_SPORTS",
+        "description": "Water sports activities.",
+    },
+
+    {
+        "name": "Indoor Swimming Pool",
+        "code": "INDOOR_POOL",
+        "description": "Indoor swimming pool facility.",
+    },
+
+    {
+        "name": "Conference Facilities",
+        "code": "CONFERENCE_FACILITIES",
+        "description": "Meeting and conference facilities.",
+    },
+
+    {
+        "name": "Parking",
+        "code": "PARKING",
+        "description": "Guest parking facility.",
+    },
+]
+hotel_facility_mapping = {
+
+    "Rixos Montaza Alexandria": [
+        "PRIVATE_BEACH",
+        "SWIMMING_POOL",
+        "RESTAURANT",
+        "SPA",
+        "GYM",
+        "KIDS_CLUB",
+        "PARKING",
+    ],
+
+    "Rixos Premium Alamein": [
+        "PRIVATE_BEACH",
+        "SWIMMING_POOL",
+        "RESTAURANT",
+        "SPA",
+        "GYM",
+        "KIDS_CLUB",
+        "WATER_SPORTS",
+        "PARKING",
+    ],
+
+    "Rixos Premium Seagate": [
+        "PRIVATE_BEACH",
+        "SWIMMING_POOL",
+        "RESTAURANT",
+        "SPA",
+        "GYM",
+        "KIDS_CLUB",
+        "WATER_SPORTS",
+        "CONFERENCE_FACILITIES",
+        "PARKING",
+    ],
+
+    "Rixos Premium Magawish Suites & Villas": [
+        "PRIVATE_BEACH",
+        "SWIMMING_POOL",
+        "RESTAURANT",
+        "SPA",
+        "GYM",
+        "KIDS_CLUB",
+        "WATER_SPORTS",
+        "PARKING",
+    ],
+
+    "Rixos Radamis Sharm El Sheikh": [
+        "PRIVATE_BEACH",
+        "SWIMMING_POOL",
+        "RESTAURANT",
+        "SPA",
+        "GYM",
+        "KIDS_CLUB",
+        "WATER_SPORTS",
+        "CONFERENCE_FACILITIES",
+        "PARKING",
+    ],
+
+    "Rixos Sharm El Sheikh": [
+        "PRIVATE_BEACH",
+        "SWIMMING_POOL",
+        "RESTAURANT",
+        "SPA",
+        "GYM",
+        "KIDS_CLUB",
+        "WATER_SPORTS",
+        "PARKING",
+    ],
+
+    "Club Privé by Rixos Sharm El Sheikh": [
+        "PRIVATE_BEACH",
+        "SWIMMING_POOL",
+        "RESTAURANT",
+        "SPA",
+        "GYM",
+        "PARKING",
+    ],
+
+    "Rixos Alamein": [
+        "PRIVATE_BEACH",
+        "SWIMMING_POOL",
+        "RESTAURANT",
+        "SPA",
+        "GYM",
+        "KIDS_CLUB",
+        "PARKING",
+    ],
+}
+
+
+# Centralized data moved from app/database/sample_seed.py.
+SAMPLE = "SAMPLE"
+HOTEL_PROFILES = {
+    1: {
+        "description": "A coastal city retreat set within landscaped historic gardens in Alexandria, with heritage-inspired public spaces, Mediterranean dining, beach access, and a choice of contemporary rooms and suites.",
+        "category": "Luxury coastal city resort", "rating": 5,
+        "highlights": ["Mediterranean setting", "Landscaped gardens", "Heritage-inspired architecture", "Beach access"],
+        "checkin": time(15), "checkout": time(12), "reception": "24-hour reception",
+        "accessibility": "Step-free routes and selected accessible room features are listed; confirm arrangements with the hotel.",
+        "services": "Concierge, dining, leisure, and family services.",
+    },
+    2: {
+        "description": "A modern Mediterranean beachfront resort in New Alamein, with a varied suite portfolio, family accommodation, swimming pools, and dining venues designed around the North Coast setting.",
+        "category": "Luxury beachfront resort", "rating": 5,
+        "highlights": ["Mediterranean beachfront setting", "Suites and family accommodation", "Pools", "Dining venues"],
+        "checkin": time(15), "checkout": time(12), "reception": "24-hour reception",
+        "accessibility": "Selected accessible routes and room attributes are listed; confirm exact arrangements.",
+        "services": "Concierge, family, dining, and leisure services.",
+    },
+    3: {
+        "description": "A family-oriented resort concept in Nabq Bay, Sharm El Sheikh, with a broad room mix, pool areas, children’s activities, water-based recreation, and a range of dining styles.",
+        "category": "Luxury family beach resort", "rating": 5,
+        "highlights": ["Nabq Bay setting", "Family accommodation", "Pool and water recreation", "Multiple dining styles"],
+        "checkin": time(15), "checkout": time(12), "reception": "24-hour reception",
+        "accessibility": "Accessibility information is listed for selected accommodation; confirm the route and room before travel.",
+        "services": "Family, concierge, dining, and recreation services.",
+    },
+    4: {
+        "description": "An all-suite and villa resort concept in Hurghada, organized around gardens, lagoon-style pools, outdoor living, and relaxed Red Sea dining.",
+        "category": "Luxury suites and villas resort", "rating": 5,
+        "highlights": ["Suites and villas", "Lagoon-style pool setting", "Outdoor living", "Red Sea dining"],
+        "checkin": time(15), "checkout": time(12), "reception": "24-hour reception",
+        "accessibility": "Accessibility features vary by room type; confirm before booking.",
+        "services": "Concierge, villa, dining, and leisure services.",
+    },
+    5: {
+        "description": "A multi-zone resort concept in Sharm El Sheikh with accommodation suited to couples and families, a mix of pool and beach settings, and distinct dining and entertainment areas.",
+        "category": "Luxury resort", "rating": 5,
+        "highlights": ["Multiple resort zones", "Couple and family room options", "Beach and pool settings", "Dining and entertainment"],
+        "checkin": time(15), "checkout": time(12), "reception": "24-hour reception",
+        "accessibility": "Accessibility arrangements differ by zone and room; confirm the specific route and accommodation.",
+        "services": "Concierge, dining, family, and entertainment services.",
+    },
+    6: {
+        "description": "A Red Sea resort concept in Nabq Bay with contemporary rooms and suites, landscaped pool areas, beach recreation, wellness, and evening entertainment.",
+        "category": "Luxury Red Sea resort", "rating": 5,
+        "highlights": ["Nabq Bay setting", "Pool and beach recreation", "Wellness", "Evening entertainment"],
+        "checkin": time(15), "checkout": time(12), "reception": "24-hour reception",
+        "accessibility": "Accessibility features vary by accommodation; contact the hotel to confirm requirements.",
+        "services": "Concierge, wellness, dining, and recreation services.",
+    },
+    7: {
+        "description": "A private villa retreat concept within Sharm El Sheikh, with multi-bedroom layouts, personal outdoor space, dedicated host-style service, and access to selected resort facilities.",
+        "category": "Luxury private villa retreat", "rating": 5,
+        "highlights": ["Private villa layouts", "Multi-bedroom accommodation", "Outdoor living", "Dedicated host service"],
+        "checkin": time(15), "checkout": time(12), "reception": "24-hour resort reception",
+        "accessibility": "Villa access and step-free layouts vary; confirm the specific villa configuration.",
+        "services": "Villa host, dining, and resort-access services.",
+    },
+    8: {
+        "description": "A relaxed North Coast resort concept near Alamein, combining garden and sea-view accommodation with family suites, pools, dining, and beach activities.",
+        "category": "Luxury coastal resort", "rating": 5,
+        "highlights": ["North Coast setting", "Garden and sea-view rooms", "Family suites", "Pools and beach activities"],
+        "checkin": time(15), "checkout": time(12), "reception": "24-hour reception",
+        "accessibility": "Accessibility information varies by room type and public area; confirm before arrival.",
+        "services": "Family, concierge, dining, and beach services.",
+    },
+}
+ROOM_RENAMES = {
+    3: {
+        "Superior Room (DEMO)": "Superior Room Garden View",
+        "Deluxe Room (DEMO)": "Deluxe Room Sea View",
+        "Premium Room (DEMO)": "Premium Room Pool View",
+        "Family Room (DEMO)": "Family Room Garden View",
+        "Suite (DEMO)": "Junior Suite Sea View",
+    },
+    6: {
+        "Standard Room (DEMO)": "Standard Room Garden View",
+        "Deluxe Room (DEMO)": "Deluxe Room Sea View",
+        "Premium Room (DEMO)": "Premium Room Pool View",
+        "Suite (DEMO)": "Junior Suite Sea View",
+    },
+    7: {
+        "Private Villa (DEMO)": "Signature Private Pool Villa",
+        "One Bedroom Villa (DEMO)": "One Bedroom Pool Villa",
+        "Two Bedroom Villa (DEMO)": "Two Bedroom Pool Villa",
+        "Three Bedroom Villa (DEMO)": "Three Bedroom Garden Villa",
+    },
+    8: {
+        "Standard Room (DEMO)": "Standard Room Garden View",
+        "Deluxe Room (DEMO)": "Deluxe Room Sea View",
+        "Sea View Room (DEMO)": "Premium Room Panoramic Sea View",
+        "Suite (DEMO)": "One Bedroom Suite Garden View",
+    },
+}
+EXTRA_ROOMS = {
+    3: ["One Bedroom Family Suite", "Swim-Up Junior Suite", "Two Bedroom Family Suite"],
+    6: ["One Bedroom Garden Suite", "Family Pool View Suite", "Accessible Deluxe Room", "Two Bedroom Family Suite"],
+    7: ["Four Bedroom Signature Villa", "Family Pool Villa", "Garden Residence Villa", "Accessible One Bedroom Villa"],
+    8: ["Junior Suite Sea View", "Family Suite Garden View", "Accessible Deluxe Room", "Two Bedroom Family Suite"],
+}
+HOTEL_MULTIPLIERS = {1: 1.05, 2: 1.35, 3: 1.25, 4: 1.20, 5: 1.10, 6: 1.15, 7: 1.70, 8: 1.0}
+FEATURES = [
+    ("WIFI", "Wi-Fi", "Connectivity", "Wireless internet access in the accommodation."),
+    ("AIR_CONDITIONING", "Individually Controlled Air Conditioning", "Comfort", "Guest-controlled cooling for the room."),
+    ("SMART_TV", "Smart Television", "Entertainment", "Television with connected entertainment functions."),
+    ("SAFE", "In-Room Safe", "Comfort", "Secure storage for personal belongings."),
+    ("MINI_BAR", "Minibar", "Refreshments", "In-room chilled refreshments; consumption conditions vary by rate."),
+    ("COFFEE_TEA", "Coffee and Tea Facilities", "Refreshments", "In-room coffee and tea preparation facilities."),
+    ("ESPRESSO_MACHINE", "Espresso Machine", "Refreshments", "Espresso machine in selected accommodation."),
+    ("WORK_DESK", "Work Desk", "Work", "Dedicated writing or laptop work surface."),
+    ("BATHROBES", "Bathrobes and Slippers", "Bathroom", "Bathrobes and slippers supplied in the accommodation."),
+    ("HAIR_DRYER", "Hair Dryer", "Bathroom", "Hair dryer provided in the bathroom."),
+    ("WALK_IN_SHOWER", "Walk-In Shower", "Bathroom", "Separate walk-in shower area."),
+    ("BATHTUB", "Bathtub", "Bathroom", "Bathtub in the bathroom."),
+    ("JACUZZI", "Jacuzzi", "Bathroom", "Jacuzzi in selected accommodation."),
+    ("BALCONY", "Balcony", "Outdoor Space", "Private balcony connected to the accommodation."),
+    ("TERRACE", "Terrace", "Outdoor Space", "Private terrace connected to the accommodation."),
+    ("SEA_VIEW", "Sea View", "View", "Sea-facing outlook from the accommodation."),
+    ("GARDEN_VIEW", "Garden View", "View", "Outlook over landscaped gardens."),
+    ("POOL_VIEW", "Pool View", "View", "Outlook over a pool area."),
+    ("PANORAMIC_VIEW", "Panoramic View", "View", "Wide coastal or resort outlook, as described for the room."),
+    ("BEACH_ACCESS", "Beach Access", "Location", "Access to the resort beach area."),
+    ("BEACHFRONT", "Beachfront Setting", "Location", "Accommodation positioned directly beside the beach area."),
+    ("SWIM_UP", "Swim-Up Access", "Pool", "Direct access from the terrace to a shared pool area."),
+    ("PRIVATE_POOL", "Private Pool", "Pool", "Private pool assigned to the accommodation."),
+    ("LIVING_AREA", "Separate Living Area", "Layout", "Separate sitting area within the accommodation."),
+    ("DINING_AREA", "Dining Area", "Layout", "Dedicated dining space within the accommodation."),
+    ("KITCHENETTE", "Kitchenette", "Kitchen", "Compact food preparation area."),
+    ("FULL_KITCHEN", "Full Kitchen", "Kitchen", "Full kitchen for self-catering."),
+    ("WASHING_MACHINE", "Washing Machine", "Laundry", "Washing machine within selected villa accommodation."),
+    ("CONNECTING_ROOMS", "Connecting Rooms", "Family", "Connecting-room configuration on request, subject to allocation."),
+    ("BABY_COT", "Baby Cot on Request", "Family", "Baby cot request subject to confirmation and availability."),
+    ("ACCESSIBLE_BATHROOM", "Accessible Bathroom", "Accessibility", "Accessible bathroom features in selected room types."),
+    ("STEP_FREE_ACCESS", "Step-Free Access", "Accessibility", "Step-free route or entry for the selected accommodation."),
+]
+SAMPLE_FACILITIES = [
+    ("SWIMMING_POOL", "Swimming Pools", "Pool", "Outdoor leisure pools with family and relaxation zones."),
+    ("KIDS_POOL", "Children's Pool", "Pool", "Shallow pool area for younger guests, with adult supervision required."),
+    ("PRIVATE_BEACH", "Private Beach", "Beach", "Resort beach area with loungers and seasonal beach service."),
+    ("BEACH_CLUB", "Beach Club", "Beach", "Beachside seating and refreshments during operating hours."),
+    ("SPA", "Spa and Wellness Centre", "Wellness", "Treatment rooms, relaxation areas, and selected wellness facilities."),
+    ("GYM", "Fitness Centre", "Fitness", "Fitness equipment and exercise space for hotel guests."),
+    ("KIDS_CLUB", "Kids' Club", "Family", "Supervised activities for children during scheduled sessions."),
+    ("WATER_SPORTS", "Water Sports Centre", "Recreation", "Selected non-motorized and motorized water activities; charges may apply."),
+    ("ENTERTAINMENT", "Evening Entertainment", "Entertainment", "Scheduled music and entertainment activities."),
+    ("AQUA_PARK", "Water Park", "Recreation", "Water slides and splash areas with posted height and supervision rules."),
+    ("RESTAURANT", "Restaurants and Bars", "Dining", "A selection of buffet, à la carte, and lounge venues."),
+    ("ROOM_SERVICE", "In-Room Dining", "Dining", "In-room dining service during published operating hours."),
+    ("CONCIERGE", "Concierge Desk", "Guest Service", "Guest assistance for hotel services and local arrangements."),
+    ("LAUNDRY", "Laundry Service", "Guest Service", "Laundry and pressing service; additional charges may apply."),
+    ("AIRPORT_TRANSFER", "Airport Transfers", "Transport", "Pre-arranged airport transfers; subject to availability and charge."),
+    ("PARKING", "Guest Parking", "Transport", "Guest parking area subject to capacity and local arrangements."),
+    ("MEETING_ROOMS", "Meeting Rooms", "Business", "Meeting spaces with configurable layouts and event support."),
+    ("SHUTTLE", "Resort Shuttle", "Transport", "Internal resort shuttle on selected routes and operating hours."),
+    ("SPORTS_COURTS", "Sports Courts", "Recreation", "Outdoor courts for scheduled recreational use."),
+    ("LIBRARY_LOUNGE", "Library Lounge", "Guest Service", "Quiet lounge space for reading and relaxation."),
+]
+FACILITY_BY_HOTEL = {
+    1: ["SWIMMING_POOL", "KIDS_POOL", "PRIVATE_BEACH", "SPA", "GYM", "RESTAURANT", "ROOM_SERVICE", "CONCIERGE", "LAUNDRY", "PARKING", "MEETING_ROOMS", "ENTERTAINMENT"],
+    2: ["SWIMMING_POOL", "KIDS_POOL", "PRIVATE_BEACH", "BEACH_CLUB", "SPA", "GYM", "KIDS_CLUB", "WATER_SPORTS", "RESTAURANT", "ROOM_SERVICE", "CONCIERGE", "AIRPORT_TRANSFER", "PARKING", "ENTERTAINMENT", "SPORTS_COURTS"],
+    3: ["SWIMMING_POOL", "KIDS_POOL", "PRIVATE_BEACH", "BEACH_CLUB", "SPA", "GYM", "KIDS_CLUB", "WATER_SPORTS", "AQUA_PARK", "RESTAURANT", "ROOM_SERVICE", "CONCIERGE", "LAUNDRY", "AIRPORT_TRANSFER", "PARKING", "ENTERTAINMENT", "SHUTTLE", "SPORTS_COURTS"],
+    4: ["SWIMMING_POOL", "KIDS_POOL", "SPA", "GYM", "KIDS_CLUB", "WATER_SPORTS", "RESTAURANT", "ROOM_SERVICE", "CONCIERGE", "LAUNDRY", "AIRPORT_TRANSFER", "PARKING", "ENTERTAINMENT", "SHUTTLE", "SPORTS_COURTS"],
+    5: ["SWIMMING_POOL", "KIDS_POOL", "PRIVATE_BEACH", "BEACH_CLUB", "SPA", "GYM", "KIDS_CLUB", "WATER_SPORTS", "AQUA_PARK", "RESTAURANT", "ROOM_SERVICE", "CONCIERGE", "LAUNDRY", "AIRPORT_TRANSFER", "PARKING", "ENTERTAINMENT", "SHUTTLE", "SPORTS_COURTS"],
+    6: ["SWIMMING_POOL", "KIDS_POOL", "PRIVATE_BEACH", "SPA", "GYM", "KIDS_CLUB", "WATER_SPORTS", "RESTAURANT", "ROOM_SERVICE", "CONCIERGE", "AIRPORT_TRANSFER", "PARKING", "ENTERTAINMENT", "SPORTS_COURTS"],
+    7: ["SWIMMING_POOL", "PRIVATE_BEACH", "SPA", "GYM", "RESTAURANT", "ROOM_SERVICE", "CONCIERGE", "LAUNDRY", "AIRPORT_TRANSFER", "PARKING", "ENTERTAINMENT", "LIBRARY_LOUNGE"],
+    8: ["SWIMMING_POOL", "KIDS_POOL", "PRIVATE_BEACH", "BEACH_CLUB", "SPA", "GYM", "KIDS_CLUB", "RESTAURANT", "ROOM_SERVICE", "CONCIERGE", "AIRPORT_TRANSFER", "PARKING", "ENTERTAINMENT", "SPORTS_COURTS"],
+}
+RESTAURANTS = {
+    1: [
+        ("The Garden Table", "All-Day Dining", "International and Egyptian"),
+        ("Nariman Pavilion", "À La Carte", "Levantine"),
+        ("Azure Coast", "Seafood Grill", "Mediterranean seafood"),
+        ("The Palace Lounge", "Lounge", "Tea, coffee, and patisserie"),
+    ],
+    2: [
+        ("Salt & Shore", "All-Day Dining", "Mediterranean"),
+        ("Olive Grove", "À La Carte", "Italian"),
+        ("Blue Waters Grill", "Seafood Grill", "Seafood"),
+        ("Dune Lounge", "Lounge", "Light bites and refreshments"),
+        ("The Market", "Buffet", "International"),
+    ],
+    3: [
+        ("Turquoise Kitchen", "Buffet", "International"),
+        ("Sakura Pavilion", "À La Carte", "Japanese-inspired"),
+        ("Anatolia Table", "À La Carte", "Turkish"),
+        ("Citrus Beach Grill", "Beach Grill", "Mediterranean grill"),
+        ("Nabq Lounge", "Lounge", "Drinks and light snacks"),
+    ],
+    4: [
+        ("Lagoon Table", "All-Day Dining", "International"),
+        ("La Brise", "À La Carte", "Mediterranean"),
+        ("Fuego Grill", "Grill", "Open-fire grill"),
+        ("Palma Café", "Café", "Coffee and pastries"),
+    ],
+    5: [
+        ("Tirana Market", "Buffet", "International"),
+        ("Blue Planet Kitchen", "All-Day Dining", "International and family favourites"),
+        ("Lotus Room", "À La Carte", "Asian-inspired"),
+        ("Saffron House", "À La Carte", "Middle Eastern"),
+        ("Beachside Ember", "Beach Grill", "Grilled seafood and vegetables"),
+    ],
+    6: [
+        ("The Reef Table", "Buffet", "International"),
+        ("Lalezar Kitchen", "À La Carte", "Turkish and Mediterranean"),
+        ("Coral Grill", "Grill", "Seafood and grill"),
+        ("Sunset Lounge", "Lounge", "Drinks and light bites"),
+    ],
+    7: [
+        ("Villa Dining Room", "In-Villa Dining", "International and Egyptian"),
+        ("The Courtyard", "À La Carte", "Mediterranean"),
+        ("Palm Pavilion", "Lounge", "Tea, coffee, and refreshments"),
+        ("Private Beach Grill", "Beach Grill", "Seafood and grill"),
+    ],
+    8: [
+        ("Alamein Market", "Buffet", "International"),
+        ("Coastal Olive", "À La Carte", "Mediterranean"),
+        ("Sea Glass Grill", "Seafood Grill", "Seafood"),
+        ("North Coast Café", "Café", "Coffee and pastries"),
+    ],
+}
+POLICY_TYPES = [
+    ("CHECK_IN", "Arrival and departure", "Check-in begins at 15:00 and check-out is by 12:00. Early arrival and late departure are subject to availability and may carry a charge.", {"check_in": "15:00", "check_out": "12:00"}),
+    ("CANCELLATION", "Cancellation", "Flexible-rate bookings may be cancelled without charge until seven days before arrival. Later cancellation may incur a one-night charge; the booked rate terms take precedence.", {"free_cancellation_until_days": 7, "late_fee": "one night", "rate_plan_overrides": True}),
+    ("MODIFICATION", "Reservation changes", "Reservation changes are subject to availability and the conditions of the selected rate. A change may alter the nightly price.", {"subject_to_availability": True}),
+    ("CHILDREN", "Children and occupancy", "Children are welcome. Maximum occupancy and child capacity vary by room type; each room category has its own listed capacity.", {"capacity_source": "room_type"}),
+    ("EXTRA_BED", "Extra beds and baby cots", "Extra-bed and cot requests must be made in advance and are subject to room layout, availability, and any applicable charge.", {"pre_request": True}),
+    ("PETS", "Pets", "Pets are not accommodated, except where applicable law requires otherwise. Confirm service-animal arrangements directly with the hotel.", {"pets_allowed": False, "service_animal_confirmation": True}),
+    ("SMOKING", "Smoking", "Guest rooms are non-smoking. Smoking is permitted only in designated outdoor areas where provided.", {"guest_rooms_smoking": False}),
+    ("DEPOSIT", "Deposit and payment", "A payment card may be requested to guarantee the stay, and a pre-authorisation may be taken at arrival. Actual requirements depend on the selected rate.", {"pre_authorisation": True, "rate_plan_overrides": True}),
+    ("IDENTIFICATION", "Guest identification", "Each adult guest should present valid identification at check-in. Requirements for international guests may differ.", {"adult_identification": True}),
+    ("POOL", "Pool and beach safety", "Children must be supervised by a responsible adult in pool and beach areas. Facility hours and seasonal access are subject to posted notices.", {"children_supervision": True}),
+    ("DRESS_CODE", "Restaurant dress", "Resort-smart attire is requested in evening à la carte venues; swimwear is not suitable in indoor dining rooms.", {"evening_venues": "resort-smart"}),
+    ("ACCESSIBILITY", "Accessibility requests", "Accessibility needs should be shared before arrival so the hotel can confirm the most suitable route, room, and assistance.", {"advance_notice_recommended": True}),
+]
+FAQ_PAIRS = [
+    ("rooms", "Which room types can I compare?", "I can compare the room categories, occupancy, layout, outlook, and registered amenities shown for this property."),
+    ("family", "Which rooms suit a family?", "Room suitability depends on the registered adult and child capacity. Share your party size and I can narrow the options."),
+    ("rates", "What is included in the rate?", "Inclusions depend on the selected rate plan. The plan lists its meal basis, included services, and conditions."),
+    ("availability", "Can you check availability?", "Yes. Please share your check-in and check-out dates, number of adults, children, and rooms required."),
+    ("policies", "What time is check-in?", "The listed check-in time is indicative; please confirm current arrangements with the hotel."),
+    ("facilities", "What facilities are available?", "Facilities vary by property. I can share the facilities linked to the hotel you select."),
+    ("dining", "Do I need to reserve a restaurant?", "Reservation conditions vary by venue and are shown with each restaurant where specified."),
+    ("offers", "Can an offer be combined with another offer?", "Combination rules are shown on each offer when the hotel has supplied them."),
+    ("contact", "Can you give me the official hotel contact?", "Official contact details are not yet confirmed. Please use a contact channel published by the hotel."),
+    ("transport", "Can you arrange airport transportation?", "Transport options depend on the selected property. Service information is indicative and should be confirmed with the hotel."),
+]
+FAQ_AR = [
+    ("rooms", "ما أنواع الغرف التي يمكنني مقارنتها؟", "يمكنني مقارنة فئات الغرف والسعة والتصميم والإطلالة والميزات المسجلة لهذا الفندق."),
+    ("family", "ما الغرف المناسبة للعائلات؟", "تعتمد ملاءمة الغرفة على السعة المسجلة للبالغين والأطفال. اذكر عدد أفراد مجموعتك لأساعدك في تحديد الخيارات."),
+    ("rates", "ما الذي يشمله السعر؟", "تختلف المزايا حسب خطة السعر. توضح الخطة نوع الوجبات والخدمات المشمولة والشروط."),
+    ("availability", "هل يمكنكم التحقق من التوافر؟", "نعم. أرسل تاريخي الوصول والمغادرة وعدد البالغين والأطفال والغرف المطلوبة."),
+    ("policies", "ما موعد تسجيل الوصول؟", "موعد تسجيل الوصول المدرج إرشادي؛ يُرجى تأكيد الترتيبات الحالية مع الفندق."),
+    ("facilities", "ما المرافق المتاحة؟", "تختلف المرافق حسب الفندق. يمكنني عرض المرافق المرتبطة بالفرع الذي تختاره."),
+    ("dining", "هل أحتاج إلى حجز المطعم؟", "تختلف شروط الحجز حسب المطعم، وتظهر عند توفرها في معلومات كل مطعم."),
+    ("offers", "هل يمكن الجمع بين عرضين؟", "تُعرض قواعد الجمع ضمن كل عرض عندما تكون مسجلة لدى الفندق."),
+    ("contact", "هل يمكنكم تزويدي بجهة الاتصال الرسمية؟", "بيانات الاتصال الرسمية غير مؤكدة بعد. يُرجى استخدام وسيلة اتصال منشورة من الفندق."),
+    ("transport", "هل يمكن ترتيب النقل من المطار؟", "تختلف خيارات النقل حسب الفندق. معلومات الخدمة إرشادية ويجب تأكيدها مع الفندق."),
+]
+
+
+# Centralized data moved from app/database/sample_seed_extended.py.
+ROOM_TOTALS = {
+    1: 320,   # Rixos Montaza Alexandria
+    2: 360,   # Rixos Premium Alamein
+    3: 420,   # Rixos Premium Seagate
+    4: 240,   # Rixos Premium Magawish Suites & Villas
+    5: 380,   # Rixos Radamis Sharm El Sheikh
+    6: 560,   # Rixos Sharm El Sheikh
+    7: 64,    # Club Privé by Rixos (private villas)
+    8: 340,   # Rixos Alamein
+}
+AIRPORTS = {
+    1: [("ALY", "El Nouzha Airport", "مطار النزهة", 18, True), ("HBE", "Borg El Arab International Airport", "مطار برج العرب الدولي", 62, False)],
+    2: [("DBB", "Alamein International Airport", "مطار العلمين الدولي", 22, True), ("HBE", "Borg El Arab International Airport", "مطار برج العرب الدولي", 115, False)],
+    3: [("SSH", "Sharm El Sheikh International Airport", "مطار شرم الشيخ الدولي", 14, True)],
+    4: [("HRG", "Hurghada International Airport", "مطار الغردقة الدولي", 24, True)],
+    5: [("SSH", "Sharm El Sheikh International Airport", "مطار شرم الشيخ الدولي", 27, True)],
+    6: [("SSH", "Sharm El Sheikh International Airport", "مطار شرم الشيخ الدولي", 26, True)],
+    7: [("SSH", "Sharm El Sheikh International Airport", "مطار شرم الشيخ الدولي", 26, True)],
+    8: [("DBB", "Alamein International Airport", "مطار العلمين الدولي", 38, True), ("HBE", "Borg El Arab International Airport", "مطار برج العرب الدولي", 105, False)],
+}
+VEHICLES = [
+    ("PRIVATE_CAR", 3, "3 large suitcases", 1.0, "PER_VEHICLE", 24, True),
+    ("MINIVAN", 7, "7 large suitcases", 1.45, "PER_VEHICLE", 24, True),
+    ("SHARED_SHUTTLE", 12, "1 suitcase per guest", 0.0, "PER_PERSON", 48, False),
+]
+KIDS_POOL = {
+    1: dict(depth=(0.3, 0.6), ages="up to 12", heated=True, hours="09:00-17:00", location="Garden terrace next to the main pool", extra="shaded seating for parents"),
+    2: dict(depth=(0.3, 0.6), ages="up to 12", heated=False, hours="09:00-18:00", location="Beside the main leisure pool", extra="a small splash area"),
+    3: dict(depth=(0.3, 0.7), ages="up to 12", heated=False, hours="09:00-18:00", location="Family pool zone near the Kids' Club", extra="water jets and a mini slide"),
+    4: dict(depth=(0.3, 0.6), ages="up to 12", heated=True, hours="09:00-18:00", location="Lagoon pool area", extra="shaded seating for parents"),
+    5: dict(depth=(0.3, 0.6), ages="up to 12", heated=False, hours="09:00-18:00", location="Blue Planet family pool zone", extra="a shallow splash area"),
+    6: dict(depth=(0.3, 0.6), ages="up to 12", heated=False, hours="09:00-18:00", location="Main pool complex", extra="a mini slide"),
+    7: dict(depth=(0.3, 0.5), ages="up to 12", heated=True, hours="09:00-17:00", location="Club pool courtyard, near the family villas", extra="private shaded seating"),
+    8: dict(depth=(0.3, 0.6), ages="up to 12", heated=False, hours="09:00-18:00", location="Near the central pool", extra="a splash area"),
+}
+KIDS_POOL_AR = {1: ('تراس الحديقة بجوار المسبح الرئيسي', 'مقاعد مظللة للأهل'), 2: ('بجوار مسبح الاستجمام الرئيسي', 'منطقة رش صغيرة'), 3: ('منطقة مسابح العائلات بالقرب من نادي الأطفال', 'نوافير مياه وزحليقة صغيرة'), 4: ('منطقة مسبح اللاجون', 'مقاعد مظللة للأهل'), 5: ('منطقة مسابح العائلات في بلو بلانيت', 'منطقة رش قليلة العمق'), 6: ('مجمع المسبح الرئيسي', 'زحليقة صغيرة'), 7: ('فناء مسبح النادي بالقرب من فيلات العائلات', 'مقاعد مظللة خاصة'), 8: ('بالقرب من المسبح المركزي', 'منطقة رش')}
+MEAL_TIMES = {"breakfast": "07:00-10:30", "lunch": "12:30-15:00", "dinner": "18:30-22:00"}
+DIETARY = ["vegetarian", "vegan on request", "halal", "gluten-free on request", "allergy notes at check-in"]
+DIETARY_AR = ["نباتي", "نباتي صرف عند الطلب", "حلال", "خالٍ من الجلوتين عند الطلب", "تسجيل الحساسية عند الوصول"]
+CHILD_POLICY_AR = "تعتمد شروط وجبات الأطفال على عمر الطفل وخطة السعر المختارة؛ يُرجى تأكيد الفئات العمرية وأي رسوم مع الفندق. تتوفر عادة وجبات الأطفال وكراسي الطعام وتسخين طعام الرضع عند الطلب."
+CHILD_POLICY = "Children's meal terms follow the child's age and the selected rate; confirm the exact age bands and any charge with the hotel. Children's menu items, baby-food warming and high chairs are normally available on request."
+MEAL_PLANS = [
+    dict(code="BREAKFAST", name="Bed & Breakfast", name_ar="إقامة مع الإفطار",
+         meals=["breakfast"], times={"breakfast": MEAL_TIMES["breakfast"]},
+         description="Daily breakfast buffet in the main restaurant. All other meals and drinks are paid separately.",
+         beverages="Tea, coffee and juices served at breakfast.",
+         access="Breakfast in the main restaurant. À la carte venues are charged separately.",
+         not_included="Lunch, dinner, snacks, and drinks outside breakfast."),
+    dict(code="HALF_BOARD", name="Half Board", name_ar="نصف إقامة (إفطار وعشاء)",
+         meals=["breakfast", "dinner"], times={"breakfast": MEAL_TIMES["breakfast"], "dinner": MEAL_TIMES["dinner"]},
+         description="Daily breakfast and dinner at the main buffet restaurant.",
+         beverages="Water, tea and coffee with the included meals. Other drinks are charged separately.",
+         access="Buffet breakfast and dinner. À la carte dinner may require reservation and a supplement.",
+         not_included="Lunch, snacks, and drinks outside the included meals."),
+    dict(code="FULL_BOARD", name="Full Board", name_ar="إقامة كاملة (إفطار وغداء وعشاء)",
+         meals=["breakfast", "lunch", "dinner"], times=dict(MEAL_TIMES),
+         description="Daily breakfast, lunch and dinner at the main buffet restaurant.",
+         beverages="Water, tea and coffee with the included meals. Other drinks are charged separately.",
+         access="Three buffet meals a day. À la carte venues may require reservation and a supplement.",
+         not_included="Snacks and drinks outside the included meals."),
+    dict(code="ALL_INCLUSIVE", name="All Inclusive", name_ar="شامل كل شيء",
+         meals=["breakfast", "lunch", "dinner", "snacks"], times={**MEAL_TIMES, "snacks": "15:30-17:30"},
+         description="Breakfast, lunch, dinner and daytime snacks, with selected drinks during bar opening hours.",
+         beverages="Selected soft drinks, juices, tea, coffee and selected local beverages during bar opening hours.",
+         access="Buffet restaurants and selected à la carte venues, subject to reservation and venue rules.",
+         not_included="Premium or imported drinks, room service, spa and water-sports charges."),
+]
+STANDARD_MEAL_PLAN_TYPES = [
+    ("RO", "Room Only", "إقامة فقط", "Accommodation without meals included.", "إقامة دون وجبات مشمولة.", []),
+    ("BB", "Bed & Breakfast", "إقامة وإفطار", "Accommodation with breakfast included.", "إقامة يشمل سعرها الإفطار.", ["breakfast"]),
+    ("HB", "Half Board", "نصف إقامة", "Accommodation with two meals per day; the exact meals depend on the offer.", "إقامة تشمل وجبتين يوميًا؛ وتُحدد الوجبات المشمولة حسب العرض.", []),
+    ("FB", "Full Board", "إقامة كاملة", "Accommodation with three meals per day; exact inclusions depend on the offer.", "إقامة تشمل ثلاث وجبات يوميًا؛ وتُحدد التفاصيل حسب العرض.", ["breakfast", "lunch", "dinner"]),
+    ("AI", "All Inclusive", "شامل كليًا", "A package category that may include meals and other items as specified by the hotel.", "فئة باقة قد تشمل الوجبات وعناصر أخرى وفق تفاصيل الفندق.", []),
+    ("UAI", "Ultra All Inclusive", "شامل كليًا ألترا", "An all-inclusive package variant whose exact inclusions are hotel-specific.", "صيغة من الشامل كليًا، وتختلف تفاصيلها حسب الفندق.", []),
+    ("SAI", "Soft All Inclusive", "شامل كليًا للمشروبات غير الكحولية", "An all-inclusive variant generally limited to non-alcoholic drinks; confirm the actual terms with the hotel.", "صيغة من الشامل كليًا تقتصر عادةً على المشروبات غير الكحولية؛ يجب تأكيد الشروط مع الفندق.", []),
+    ("PAI", "Premium All Inclusive", "شامل كليًا بريميوم", "A premium all-inclusive package variant whose exact inclusions are hotel-specific.", "صيغة بريميوم من الشامل كليًا، وتختلف تفاصيلها حسب الفندق.", []),
+]
+AR_TEXT = {'BREAKFAST': ('بوفيه إفطار يومي في المطعم الرئيسي. باقي الوجبات والمشروبات تُدفع بشكل منفصل.', 'شاي وقهوة وعصائر مع الإفطار.', 'الإفطار في المطعم الرئيسي. مطاعم الألا كارت بتُحاسب بشكل منفصل.', 'الغداء والعشاء والسناكس والمشروبات خارج الإفطار.'), 'HALF_BOARD': ('إفطار وعشاء يوميًا في مطعم البوفيه الرئيسي.', 'مياه وشاي وقهوة مع الوجبات المشمولة. باقي المشروبات تُدفع بشكل منفصل.', 'بوفيه الإفطار والعشاء. عشاء الألا كارت قد يتطلب حجزًا ورسومًا إضافية.', 'الغداء والسناكس والمشروبات خارج الوجبات المشمولة.'), 'FULL_BOARD': ('إفطار وغداء وعشاء يوميًا في مطعم البوفيه الرئيسي.', 'مياه وشاي وقهوة مع الوجبات المشمولة. باقي المشروبات تُدفع بشكل منفصل.', 'ثلاث وجبات بوفيه يوميًا. مطاعم الألا كارت قد تتطلب حجزًا ورسومًا إضافية.', 'السناكس والمشروبات خارج الوجبات المشمولة.'), 'ALL_INCLUSIVE': ('إفطار وغداء وعشاء وسناكس نهارية مع مشروبات مختارة خلال مواعيد البارات.', 'مشروبات غازية وعصائر وشاي وقهوة ومشروبات محلية مختارة خلال مواعيد البارات.', 'مطاعم البوفيه ومطاعم ألا كارت مختارة، بحسب الحجز وقواعد كل مطعم.', 'المشروبات المستوردة أو الفاخرة وخدمة الغرف والسبا ورسوم الرياضات المائية.')}
+PROFILE_AR = {
+    1: ("منتجع ساحلي في قلب حدائق المنتزه التاريخية بالإسكندرية، بتصميم مستوحى من التراث ومطاعم متوسطية ووصول للشاطئ، وغرف وأجنحة عصرية.",
+        ["أجواء متوسطية", "حدائق منسقة", "عمارة مستوحاة من التراث", "وصول للشاطئ"]),
+    2: ("منتجع عصري على شاطئ البحر المتوسط في العلمين الجديدة، بتشكيلة متنوعة من الأجنحة والإقامة العائلية وحمامات سباحة ومطاعم على الساحل الشمالي.",
+        ["إطلالة على شاطئ المتوسط", "أجنحة وإقامة عائلية", "حمامات سباحة", "مطاعم متنوعة"]),
+    3: ("منتجع عائلي في خليج نبق بشرم الشيخ، بتشكيلة واسعة من الغرف ومناطق سباحة وأنشطة للأطفال ورياضات مائية وأنماط مطاعم مختلفة.",
+        ["موقع في خليج نبق", "إقامة عائلية", "مسابح ورياضات مائية", "أنماط مطاعم متعددة"]),
+    4: ("منتجع أجنحة وفيلات في الغردقة، بحدائق ومسابح على طراز اللاجون ومساحات خارجية للمعيشة ومطاعم على البحر الأحمر.",
+        ["أجنحة وفيلات", "مسابح على طراز اللاجون", "معيشة في الهواء الطلق", "مطاعم على البحر الأحمر"]),
+    5: ("منتجع متعدد المناطق في شرم الشيخ مناسب للأزواج والعائلات، بين المسابح والشاطئ، ومناطق مطاعم وترفيه منفصلة.",
+        ["مناطق منتجع متعددة", "غرف للأزواج والعائلات", "شاطئ ومسابح", "مطاعم وترفيه"]),
+    6: ("منتجع على البحر الأحمر في خليج نبق بغرف وأجنحة عصرية ومسابح منسقة وأنشطة شاطئية وسبا وترفيه مسائي.",
+        ["موقع في خليج نبق", "مسابح وأنشطة شاطئية", "سبا", "ترفيه مسائي"]),
+    7: ("ملاذ فيلات خاصة داخل شرم الشيخ، بفيلات متعددة غرف النوم ومساحات خارجية خاصة وخدمة مضيف مخصصة ودخول لبعض مرافق المنتجع.",
+        ["فيلات خاصة", "إقامة متعددة غرف النوم", "معيشة في الهواء الطلق", "خدمة مضيف مخصصة"]),
+    8: ("منتجع هادئ على الساحل الشمالي بالقرب من العلمين، يجمع بين غرف بإطلالة على الحديقة والبحر وأجنحة عائلية ومسابح ومطاعم وأنشطة شاطئية.",
+        ["موقع على الساحل الشمالي", "غرف بإطلالة حديقة وبحر", "أجنحة عائلية", "مسابح وأنشطة شاطئية"]),
+}
+VENUE_AR = {
+    "All-Day Dining": "مطعم طوال اليوم", "Lounge": "لاونج", "Seafood Grill": "مشاوي بحرية", "Buffet": "بوفيه",
+    "In-Villa Dining": "طعام داخل الفيلا", "Grill": "مشويات", "À La Carte": "ألا كارت", "Café": "كافيه", "Beach Grill": "مشويات على الشاطئ",
+}
+CUISINE_AR = {
+    "Mediterranean grill": "مشويات متوسطية", "Turkish": "تركي", "Levantine": "شامي", "Coffee and pastries": "قهوة ومعجنات",
+    "Seafood and grill": "مأكولات بحرية ومشويات", "Open-fire grill": "مشويات على النار", "Japanese-inspired": "مستوحى من المطبخ الياباني",
+    "Middle Eastern": "شرق أوسطي", "Light bites and refreshments": "وجبات خفيفة ومرطبات", "Tea, coffee, and patisserie": "شاي وقهوة وحلويات",
+    "Italian": "إيطالي", "International and family favourites": "عالمي وأطباق عائلية مفضلة", "Seafood": "مأكولات بحرية",
+    "Grilled seafood and vegetables": "مأكولات بحرية وخضار مشوية", "International": "عالمي", "Drinks and light bites": "مشروبات ووجبات خفيفة",
+    "Turkish and Mediterranean": "تركي ومتوسطي", "Mediterranean seafood": "مأكولات بحرية متوسطية", "International and Egyptian": "عالمي ومصري",
+    "Mediterranean": "متوسطي", "Tea, coffee, and refreshments": "شاي وقهوة ومرطبات", "Asian-inspired": "مستوحى من المطبخ الآسيوي",
+    "Drinks and light snacks": "مشروبات وسناكس خفيفة",
+}
+POLICY_AR = {'CHECK_IN': ('الوصول والمغادرة', 'تسجيل الوصول من الساعة 15:00 وتسجيل المغادرة قبل الساعة 12:00. الوصول المبكر أو المغادرة المتأخرة حسب التوفر وقد يترتب عليهما رسوم.'), 'CANCELLATION': ('الإلغاء', 'الحجوزات ذات السعر المرن يمكن إلغاؤها دون رسوم حتى 7 أيام قبل الوصول. الإلغاء بعد ذلك قد يترتب عليه رسوم ليلة واحدة، وتسري شروط السعر المحجوز.'), 'MODIFICATION': ('تعديل الحجز', 'تعديل الحجز حسب التوفر وشروط السعر المختار، وقد يغيّر التعديل سعر الليلة.'), 'CHILDREN': ('الأطفال والسعة', 'الأطفال مرحب بهم. السعة القصوى وعدد الأطفال يختلفان من نوع غرفة لآخر، ولكل فئة غرفة سعتها المسجلة.'), 'EXTRA_BED': ('الأسرّة الإضافية وسرير الطفل', 'طلبات السرير الإضافي وسرير الأطفال تُرسل مسبقًا وتخضع لتصميم الغرفة والتوفر وأي رسوم.'), 'PETS': ('الحيوانات الأليفة', 'الحيوانات الأليفة غير مسموح بها، إلا إذا اقتضى القانون غير ذلك. يُرجى تأكيد ترتيبات حيوانات الخدمة مع الفندق مباشرة.'), 'SMOKING': ('التدخين', 'غرف الإقامة لغير المدخنين. التدخين مسموح في الأماكن الخارجية المخصصة فقط.'), 'DEPOSIT': ('الدفع والضمان', 'قد يُطلب بطاقة دفع لضمان الإقامة، وقد يتم حجز مبلغ مؤقت عند الوصول. المتطلبات الفعلية تعتمد على السعر المختار.'), 'IDENTIFICATION': ('إثبات الهوية', 'على كل نزيل بالغ تقديم إثبات هوية ساري عند تسجيل الوصول، وقد تختلف المتطلبات للنزلاء الأجانب.'), 'POOL': ('سلامة المسابح والشاطئ', 'يجب أن يكون الأطفال برفقة شخص بالغ مسؤول في المسابح والشاطئ. مواعيد المرافق والوصول الموسمي حسب اللافتات المعلنة.'), 'DRESS_CODE': ('ملابس المطاعم', 'يُفضل الزي الراقي المناسب للمنتجع في مطاعم الألا كارت المسائية، ولا يُناسب ملابس السباحة في المطاعم الداخلية.'), 'ACCESSIBILITY': ('طلبات سهولة الوصول', 'يُرجى إبلاغ الفندق باحتياجات سهولة الوصول قبل الوصول ليتمكن من تأكيد أنسب مسار وغرفة ومساعدة.'), 'AIRPORT_TRANSFER': ('التوصيل من المطار', 'يتم ترتيب التوصيل من المطار مسبقًا عن طريق الفندق. يُرجى إرسال رقم الرحلة وموعد الوصول قبل 24 ساعة على الأقل. الأسعار اتجاه واحد واسترشادية.'), 'KIDS_POOL': ('مسبح الأطفال', 'مسبح الأطفال قليل العمق ومخصص للصغار. يجب أن يبقى شخص بالغ مسؤول مع الأطفال طوال الوقت، ومواعيد التشغيل حسب اللافتات.'), 'DIETARY': ('المتطلبات الغذائية', 'تتوفر خيارات نباتية وحلال. طلبات النباتي الصرف والخالي من الجلوتين والحساسية تُرسل مسبقًا ليجهزها المطبخ.'), 'CHILD_MEALS': ('وجبات الأطفال', 'شروط وجبات الأطفال تعتمد على العمر وخطة السعر. تتوفر عند الطلب قوائم الأطفال وكراسي الطعام وتسخين طعام الرضع.')}
+FEATURES_AR = {'ACCESSIBLE_BATHROOM': ('حمام مهيأ لذوي الاحتياجات الخاصة', 'حمام فيه مساحات وتجهيزات تناسب ذوي الاحتياجات الخاصة (مقابض وأرضية آمنة ومساحة للكرسي المتحرك).'), 'STEP_FREE_ACCESS': ('مدخل بدون درجات', 'مسار ودخول للوحدة من غير سلالم أو درجات، مناسب للكراسي المتحركة وكبار السن.'), 'JACUZZI': ('جاكوزي', 'حوض جاكوزي بفقاعات مياه داخل الوحدة للاسترخاء.'), 'BATHROBES': ('بَرنس وشبشب', 'بَرنس وشبشب حمام متوفرين في الغرفة تستخدمهم أثناء الإقامة.'), 'HAIR_DRYER': ('سشوار', 'سشوار جاهز في الحمام.'), 'WALK_IN_SHOWER': ('دش واسع (ووك إن)', 'منطقة دش منفصلة وواسعة تدخلها مباشرة من غير حوض أو حاجز.'), 'BATHTUB': ('بانيو', 'حوض استحمام في الحمام.'), 'AIR_CONDITIONING': ('تكييف بتحكم فردي', 'بتتحكم بنفسك في درجة حرارة الغرفة من غير ما تعتمد على تكييف مركزي.'), 'SAFE': ('خزنة داخل الغرفة', 'خزنة صغيرة تحفظ فيها الفلوس والجواز والمتعلقات الثمينة.'), 'WIFI': ('واي فاي', 'إنترنت لاسلكي داخل الغرفة.'), 'SMART_TV': ('تلفزيون ذكي', 'تلفزيون متصل بالإنترنت وفيه تطبيقات ترفيه.'), 'CONNECTING_ROOMS': ('غرف متصلة', 'غرفتين ليهم باب داخلي بينهم، مناسبة للعائلات الكبيرة. بتتوفر عند الطلب وحسب التوفر.'), 'BABY_COT': ('سرير أطفال عند الطلب', 'سرير للرضع بيتجهز لو طلبته مسبقًا، وحسب التوفر.'), 'KITCHENETTE': ('مطبخ صغير', 'ركن صغير فيه تجهيزات بسيطة لتحضير أكل خفيف أو مشروبات.'), 'FULL_KITCHEN': ('مطبخ كامل', 'مطبخ مجهز تقدر تطبخ فيه بنفسك.'), 'WASHING_MACHINE': ('غسالة', 'غسالة ملابس داخل الفيلا.'), 'LIVING_AREA': ('منطقة جلوس منفصلة', 'ركن جلوس منفصل عن مكان النوم، يعني صالة صغيرة جوه الجناح.'), 'DINING_AREA': ('منطقة طعام', 'ترابيزة ومكان مخصص للأكل داخل الوحدة.'), 'BEACH_ACCESS': ('وصول للشاطئ', 'تقدر توصل لشاطئ المنتجع بسهولة.'), 'BEACHFRONT': ('على الشاطئ مباشرة', 'الوحدة قريبة جدًا من الشاطئ ومن غير فواصل.'), 'BEACH_FRONT': ('على الشاطئ مباشرة', 'الوحدة قريبة جدًا من الشاطئ ومن غير فواصل.'), 'BALCONY': ('شرفة (بلكونة)', 'شرفة خاصة بالغرفة تقعد فيها وتشوف الإطلالة.'), 'TERRACE': ('تراس', 'تراس خاص متصل بالوحدة، غالبًا أوسع من البلكونة.'), 'PRIVATE_POOL': ('مسبح خاص', 'مسبح للوحدة بتاعك لوحدك ومحدش بيشاركك فيه.'), 'SWIM_UP': ('نزول مباشر للمسبح', 'من التراس بتنزل مباشرة على مسبح مشترك.'), 'MINI_BAR': ('ميني بار', 'ثلاجة صغيرة بمشروبات باردة داخل الغرفة. شروط الاستهلاك بتختلف من فندق لفندق.'), 'COFFEE_TEA': ('تحضير شاي وقهوة', 'أدوات وكاسات لعمل الشاي والقهوة في الغرفة.'), 'ESPRESSO_MACHINE': ('ماكينة إسبريسو', 'ماكينة قهوة إسبريسو داخل بعض الوحدات.'), 'COFFEE_MACHINE': ('ماكينة قهوة', 'ماكينة قهوة متوفرة داخل الوحدة.'), 'SEA_VIEW': ('إطلالة بحرية', 'الغرفة مواجهة للبحر.'), 'GARDEN_VIEW': ('إطلالة على الحديقة', 'الغرفة مطلة على الحدائق المنسقة.'), 'POOL_VIEW': ('إطلالة على المسبح', 'الغرفة مطلة على منطقة مسبح.'), 'PANORAMIC_VIEW': ('إطلالة بانورامية', 'إطلالة واسعة على الساحل أو المنتجع.'), 'WORK_DESK': ('مكتب', 'سطح مخصص للكتابة أو الشغل على اللاب توب.')}
+FACILITIES_AR = {'PRIVATE_BEACH': ('الشاطئ الخاص', 'شاطئ مخصص لنزلاء الفندق.'), 'SWIMMING_POOL': ('حمامات السباحة', 'مسابح الفندق للكبار والعائلات.'), 'RESTAURANT': ('المطاعم والبارات', 'مطاعم وبارات داخل الفندق بأنماط مختلفة.'), 'SPA': ('السبا ومركز العناية', 'جلسات مساج وعناية واسترخاء.'), 'GYM': ('صالة رياضية', 'صالة تمارين مجهزة.'), 'KIDS_CLUB': ('نادي الأطفال', 'أنشطة وألعاب للأطفال تحت إشراف.'), 'WATER_SPORTS': ('مركز الرياضات المائية', 'أنشطة مائية على الشاطئ.'), 'INDOOR_POOL': ('مسبح داخلي', 'مسبح مغطى للاستخدام في كل الفصول.'), 'CONFERENCE_FACILITIES': ('قاعات المؤتمرات', 'قاعات للفعاليات والمؤتمرات.'), 'PARKING': ('موقف سيارات', 'موقف سيارات للنزلاء.'), 'KIDS_POOL': ('مسبح الأطفال', 'مسبح قليل العمق مخصص للصغار.'), 'BEACH_CLUB': ('نادي الشاطئ', 'منطقة ترفيه وخدمات على الشاطئ.'), 'ENTERTAINMENT': ('ترفيه مسائي', 'فقرات وعروض مسائية.'), 'AQUA_PARK': ('حديقة مائية (أكوا بارك)', 'ألعاب مائية وزحاليق.'), 'ROOM_SERVICE': ('خدمة الغرف', 'طلب الأكل والمشروبات لحد الغرفة.'), 'CONCIERGE': ('مكتب الكونسيرج', 'مساعدة في الحجوزات والأنشطة والمواصلات.'), 'LAUNDRY': ('خدمة الغسيل', 'غسيل وكي الملابس.'), 'AIRPORT_TRANSFER': ('التوصيل من المطار', 'توصيل من وإلى المطار بحجز مسبق.'), 'MEETING_ROOMS': ('غرف الاجتماعات', 'غرف اجتماعات صغيرة.'), 'SHUTTLE': ('شاتل داخل المنتجع', 'مواصلات داخلية بين أجزاء المنتجع.'), 'SPORTS_COURTS': ('ملاعب رياضية', 'ملاعب لألعاب مختلفة.'), 'LIBRARY_LOUNGE': ('لاونج المكتبة', 'ركن هادي للقراءة والاسترخاء.')}
+
+
+# Centralized data moved from app/database/sample_seed_meals_transfers.py.
+ALL = ["BREAKFAST", "HALF_BOARD", "FULL_BOARD", "ALL_INCLUSIVE"]
+LUNCH_PLANS = ["FULL_BOARD", "ALL_INCLUSIVE"]
+DINNER_PLANS = ["HALF_BOARD", "FULL_BOARD", "ALL_INCLUSIVE"]
+VEG = ["vegetarian", "halal"]
+OFFERINGS = [
+    ("BREAKFAST", "BUFFET", "Breakfast Buffet", "بوفيه الإفطار", "07:00-10:30", "daily",
+     "Open buffet breakfast with hot and cold stations.",
+     "بوفيه إفطار مفتوح بمحطات ساخنة وباردة.",
+     ["Fresh bread, croissants and pastries", "Egyptian breakfast: foul, falafel and eggs", "Live omelette and egg station",
+      "Cheeses, cold cuts and smoked fish", "Cereals, yoghurt, honey and dried fruit", "Fresh fruit and juices"],
+     ["خبز وكرواسون ومعجنات طازجة", "الفطار المصري: فول وفلافل وبيض", "محطة أومليت وبيض على الطلب",
+      "جبن وبيف وسمك مدخن", "كورن فليكس وزبادي وعسل وفواكه مجففة", "فواكه طازجة وعصائر"],
+     VEG + ["gluten-free on request"], ALL, False, False, None, None),
+    ("BREAKFAST", "ROOM_DELIVERY", "Continental Breakfast in the Room", "إفطار كونتيننتال في الغرفة", "07:00-11:00", "daily",
+     "A continental breakfast served in the room; order the evening before.",
+     "إفطار كونتيننتال يُقدَّم في الغرفة؛ يُطلب في المساء السابق.",
+     ["Bread basket and pastries", "Cheese and cold cuts", "Fruit plate", "Juice, tea or coffee"],
+     ["سلة خبز ومعجنات", "جبن وبيف", "طبق فواكه", "عصير وشاي أو قهوة"],
+     ["halal"], [], True, True, None, None),
+    ("LUNCH", "BUFFET", "Lunch Buffet", "بوفيه الغداء", "12:30-15:00", "daily",
+     "International lunch buffet in the main restaurant.",
+     "بوفيه غداء عالمي في المطعم الرئيسي.",
+     ["Salad and mezze bar", "Hot dishes and grilled meats", "Pasta station", "Egyptian dishes", "Desserts and fruit"],
+     ["بار سلطات ومقبلات", "أطباق ساخنة ومشويات", "محطة مكرونة", "أطباق مصرية", "حلويات وفواكه"],
+     VEG, LUNCH_PLANS, False, False, None, None),
+    ("LUNCH", "A_LA_CARTE", "Poolside Grill Lunch", "غداء مشويات بجانب المسبح", "12:00-17:00", "daily",
+     "Light lunch served by the pool: grills, burgers, sandwiches and salads.",
+     "غداء خفيف بجانب المسبح: مشويات وبرجر وساندوتشات وسلطات.",
+     ["Grilled chicken and fish", "Burgers and sandwiches", "Fresh salads", "Ice cream"],
+     ["دجاج وسمك مشوي", "برجر وساندوتشات", "سلطات طازجة", "آيس كريم"],
+     VEG, ["ALL_INCLUSIVE"], True, False, None, None),
+    ("AFTERNOON_SNACKS", "GRAB_AND_GO", "Afternoon Tea and Snacks", "شاي بعد الظهر وسناكس", "15:30-17:30", "daily",
+     "Tea, coffee, cakes and light savoury bites.",
+     "شاي وقهوة وكيك ومقبلات خفيفة.",
+     ["Cakes and cookies", "Sandwiches and savoury pastries", "Tea and coffee"],
+     ["كيك وبسكويت", "ساندوتشات ومعجنات مالحة", "شاي وقهوة"],
+     VEG, ["ALL_INCLUSIVE"], False, False, None, None),
+    ("DINNER", "BUFFET", "Dinner Buffet", "بوفيه العشاء", "18:30-22:00", "daily",
+     "International dinner buffet with live cooking.",
+     "بوفيه عشاء عالمي مع طهي مباشر.",
+     ["Live grill and carving station", "Seafood and fish", "Pasta and risotto", "Oriental and Egyptian dishes", "Dessert counter"],
+     ["محطة شواء وتقطيع مباشر", "مأكولات بحرية وأسماك", "مكرونة وريزوتو", "أطباق شرقية ومصرية", "ركن الحلويات"],
+     VEG + ["gluten-free on request"], DINNER_PLANS, False, False, None, None),
+    ("THEMED_NIGHTS", "THEMED_NIGHT", "Themed Dinner Nights", "ليالي العشاء الموضوعية", "18:30-22:00", "weekly",
+     "A different cuisine theme each evening at the dinner buffet.",
+     "فكرة مطبخ مختلفة كل ليلة على بوفيه العشاء.",
+     ["Sunday: Italian", "Monday: Egyptian", "Tuesday: Seafood", "Wednesday: Levantine", "Thursday: Asian-inspired",
+      "Friday: Barbecue", "Saturday: International"],
+     ["الأحد: إيطالي", "الاثنين: مصري", "الثلاثاء: مأكولات بحرية", "الأربعاء: شامي", "الخميس: مستوحى من آسيا",
+      "الجمعة: باربكيو", "السبت: عالمي"],
+     VEG, DINNER_PLANS, False, False, None, None),
+    ("DINNER", "A_LA_CARTE", "À La Carte Specialty Dinner", "عشاء ألا كارت في مطعم متخصص", "19:00-22:30", "daily",
+     "Dinner in one of the hotel's specialty restaurants; reservation required.",
+     "عشاء في أحد المطاعم المتخصصة بالفندق؛ يلزم الحجز.",
+     ["Set of specialty menus (see the restaurant list)", "Wine and drinks list"],
+     ["قوائم متخصصة (راجع قائمة المطاعم)", "قائمة مشروبات"],
+     ["halal", "vegetarian options"], ["ALL_INCLUSIVE"], True, True, None, None),
+    ("LATE_NIGHT", "GRAB_AND_GO", "Late-Night Snacks", "سناكس آخر الليل", "23:00-01:00", "daily",
+     "Light bites at the lounge after dinner.",
+     "وجبات خفيفة في اللاونج بعد العشاء.",
+     ["Sandwiches and pizza slices", "Fries and nuggets", "Soft drinks and coffee"],
+     ["ساندوتشات وبيتزا", "بطاطس ونجتس", "مشروبات غازية وقهوة"],
+     ["halal"], ["ALL_INCLUSIVE"], True, False, None, None),
+    ("KIDS", "BUFFET", "Kids' Menu and Buffet Corner", "قائمة الأطفال وركن البوفيه", "07:00-22:00", "daily",
+     "A children's corner at the buffet with mild, familiar dishes.",
+     "ركن للأطفال على البوفيه بأطباق خفيفة ومألوفة.",
+     ["Pasta with tomato sauce", "Chicken nuggets and mini pizzas", "Mashed potato and steamed vegetables",
+      "Fruit and jelly", "Baby-food warming and high chairs on request"],
+     ["مكرونة بصلصة طماطم", "نجتس دجاج وبيتزا صغيرة", "بطاطس مهروسة وخضار مسلوق",
+      "فواكه وجيلي", "تسخين طعام الرضع وكراسي أطفال عند الطلب"],
+     ["halal"], ALL, False, False,
+     "Meal terms for children depend on age and the rate; confirm age bands with the hotel.",
+     "شروط وجبات الأطفال تعتمد على العمر وخطة السعر؛ يُرجى تأكيد الفئات العمرية مع الفندق."),
+    ("ROOM_SERVICE", "ROOM_DELIVERY", "Room Service", "خدمة الغرف", "07:00-23:00", "daily",
+     "Meals and drinks delivered to the room from a set menu.",
+     "وجبات ومشروبات تُقدَّم في الغرفة من قائمة محددة.",
+     ["Sandwiches and burgers", "Pasta and grills", "Salads and soups", "Desserts and drinks"],
+     ["ساندوتشات وبرجر", "مكرونة ومشويات", "سلطات وشوربة", "حلويات ومشروبات"],
+     ["halal", "vegetarian options"], [], True, False, None, None),
+    ("SPECIAL_DIET", "SET_MENU", "Special Dietary Meals", "وجبات للاحتياجات الغذائية الخاصة", "during meal times", "daily",
+     "Vegetarian and halal dishes are always available; vegan, gluten-free and allergy meals need advance notice.",
+     "الأطباق النباتية والحلال متوفرة دائمًا؛ النباتي الصرف والخالي من الجلوتين ووجبات الحساسية تحتاج طلبًا مسبقًا.",
+     ["Vegetarian and halal: always", "Vegan and gluten-free: request 24 hours ahead", "Allergies: tell the restaurant manager on arrival"],
+     ["نباتي وحلال: متوفر دائمًا", "نباتي صرف وخالي من الجلوتين: اطلب قبلها بـ 24 ساعة", "الحساسية: أبلغ مدير المطعم عند الوصول"],
+     ["vegetarian", "vegan on request", "halal", "gluten-free on request"], ALL, False, True, None, None),
+]
+VEHICLE_DETAIL = {
+    "PRIVATE_CAR": dict(
+        name_ar="سيارة خاصة", free_wait=60, night=20, track=True, lead=180, round_trip_factor=1.9,
+        desc="A private saloon car with a driver for one party. Door-to-door, no stops.",
+        desc_ar="سيارة سيدان خاصة بسائق لمجموعتك فقط، من المطار للفندق مباشرة من غير توقف.",
+    ),
+    "MINIVAN": dict(
+        name_ar="ميني فان", free_wait=60, night=20, track=True, lead=180, round_trip_factor=1.9,
+        desc="A private minivan for larger families or extra luggage.",
+        desc_ar="ميني فان خاص للعائلات الأكبر أو الشنط الكتير.",
+    ),
+    "SHARED_SHUTTLE": dict(
+        name_ar="شاتل مشترك", free_wait=30, night=0, track=False, lead=210, round_trip_factor=1.8,
+        desc="A shared shuttle that leaves when seats are filled; the journey may include other hotels.",
+        desc_ar="شاتل مشترك بيتحرك لما المقاعد تكمل، وممكن يمر على فنادق تانية في الطريق.",
+    ),
+}
+
+# Arabic display vocabulary used by app.services.arabic_names.
+_NOUNS = {
+    "room": ("غرفة", True), "suite": ("جناح", False), "villa": ("فيلا", True), "bungalow": ("بنجالو", False),
+    "chalet": ("شاليه", False), "studio": ("استوديو", False),
+}
+_ADJECTIVES = {
+    "standard": ("قياسية", "قياسي"), "family": ("عائلية", "عائلي"), "royal": ("ملكية", "ملكي"), "presidential": ("رئاسية", "رئاسي"),
+    "accessible": ("مهيأة لذوي الاحتياجات الخاصة", "مهيأ لذوي الاحتياجات الخاصة"),
+    "superior": ("سوبيريور",) * 2, "deluxe": ("ديلوكس",) * 2, "premium": ("بريميوم",) * 2, "club": ("كلوب",) * 2,
+    "junior": ("جونيور",) * 2, "senior": ("سينيور",) * 2, "executive": ("إكزيكتيف",) * 2, "signature": ("سيجنتشر",) * 2,
+    "grand": ("جراند",) * 2, "queen": ("كوين",) * 2,
+}
+_TAILS = {"pool": "بمسبح", "garden": "بحديقة", "lagoon": "لاجون", "duplex": "دوبلكس", "residence": "ريزيدنس"}
+_BEDROOMS = {"one bedroom": "بغرفة نوم واحدة", "1 bedroom": "بغرفة نوم واحدة", "two bedroom": "بغرفتي نوم", "2 bedroom": "بغرفتي نوم",
+             "three bedroom": "بثلاث غرف نوم", "3 bedroom": "بثلاث غرف نوم", "four bedroom": "بأربع غرف نوم", "4 bedroom": "بأربع غرف نوم"}
+_VIEWS = (  # longest phrases first
+    ("panoramic sea view", "بإطلالة بحرية بانورامية"), ("panoramic view", "بإطلالة بانورامية"), ("sea view", "بإطلالة بحرية"),
+    ("garden view", "بإطلالة على الحديقة"), ("park view", "بإطلالة على الحديقة العامة"), ("pool view", "بإطلالة على المسبح"),
+    ("lagoon view", "بإطلالة على اللاجون"), ("beach front", "على الشاطئ مباشرة"), ("beachfront", "على الشاطئ مباشرة"),
+    ("beach access", "بوصول مباشر للشاطئ"), ("beach side", "بجانب الشاطئ"), ("swim-up", "بوصول مباشر للمسبح"),
+    ("swim up", "بوصول مباشر للمسبح"), ("private pool", "بمسبح خاص"),
+)
+_BEDS = (("king bed", "بسرير كينج"), ("twin beds", "بسريرين منفصلين"), ("twin bed", "بسريرين منفصلين"))
+_PHRASE_NOUNS = {"palace grand suite": None}

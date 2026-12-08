@@ -104,3 +104,6 @@ class HotelProperty(Base):
     restaurants = relationship("HotelRestaurant", back_populates="hotel", cascade="all, delete-orphan")
     policies = relationship("HotelPolicy", back_populates="hotel", cascade="all, delete-orphan")
     faqs = relationship("HotelFAQ", back_populates="hotel", cascade="all, delete-orphan")
+    airports = relationship("HotelAirport", back_populates="hotel", cascade="all, delete-orphan", order_by="HotelAirport.id")
+    meal_plans = relationship("HotelMealPlan", back_populates="hotel", cascade="all, delete-orphan", order_by="HotelMealPlan.id")
+    rooms = relationship("HotelRoom", back_populates="hotel", cascade="all, delete-orphan")

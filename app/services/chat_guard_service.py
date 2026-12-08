@@ -3,6 +3,16 @@ import json
 import logging
 import re
 
+import os
+from time import perf_counter
+
+from app.services.conversation_understanding import (
+    fold,
+    is_room_feature_question,
+    is_room_spec_request,
+    looks_like_arabizi,
+    mentions_room,
+)
 from app.services.llm_service import generate_response
 
 logger = logging.getLogger(__name__)
@@ -173,7 +183,11 @@ CLASSIFICATION RULES:
 10. Hotel questions belong to category HOTEL.
 
 11. Requests to write poems, stories, code, advertisements, or answer
-    unrelated general questions belong to OUT_OF_SCOPE.
+    unrelated general questions belong to OUT_OF_SCOPE. Judge the topic
+    semantically: an unrelated question stays OUT_OF_SCOPE even if it
+    casually mentions a hotel, while questions about lodging, a hotel,
+    or its services stay HOTEL. Use prior dialogue to recognize hotel
+    follow-ups instead of judging short messages on their own.
 
 12. If the message is too vague to classify, use UNCLEAR_INTENT
     and category UNCLEAR.
@@ -186,6 +200,26 @@ CLASSIFICATION RULES:
     German, or Other.
 
 15. Do not answer the customer. Only classify the message.
+
+EGYPTIAN ARABIC AND ARABIZI (guests write like this, understand it naturally):
+- أوضة / اوضه / أوضتين = room(s). عايز / عاوز / محتاج / نفسي = I want. فين = where.
+  بكام / بكم / كام = how much. ايه / إيه = what. ليه = why. دلوقتي = now. كده = like this.
+  احسن / أحسن / أفضل / الأنسب = best. التاني / التانية = the second / the other.
+  سرير / سريرين / أسرّة = bed(s). غرفة نوم / غرفتين نوم = bedroom(s). أفراد / أشخاص / نفر = people.
+- Arabic typed in Latin letters (e.g. "3ayez ghorfa le 4 afrad", "feen a7san fro3") is Arabic: set language to Arabic.
+- Typos, missing spaces and dialect never make a hotel question UNCLEAR. Use the conversation to resolve it.
+
+ROUTING RULES:
+- Airport, distance from the airport, pick-up, transfer, shuttle or taxi questions are
+  HOTEL_TRANSPORTATION_INQUIRY. Meal plans, what breakfast/half board/all inclusive includes,
+  meal times and dietary needs are HOTEL_MEAL_INQUIRY. A children's pool is a facility question
+  (HOTEL_FACILITY_INQUIRY). "How many rooms does the hotel have" is HOTEL_ROOM_INQUIRY.
+- A concrete room specification (number of beds, bedrooms, guests/capacity, view, private pool)
+  is HOTEL_ROOM_INQUIRY, even when no hotel is named and even when phrased in dialect.
+- "Which branch/hotel is best / better / recommended / suits a family / cheapest" is
+  HOTEL_GENERAL_INQUIRY with hotel_reference NONE (the backend compares the branches).
+- "Why?" / "and the other one?" / "and its price?" after a hotel answer continue that topic: use CURRENT.
+- A pure greeting, thanks or goodbye is not a hotel request. (The backend answers these before you.)
 
 INTENT GUIDANCE:
 
@@ -247,7 +281,10 @@ def build_classification_prompt(
         else:
             role = "Unknown"
 
-        context_lines.append(f"{role}: {content}")
+        # Long assistant answers (room lists) only slow the classifier down; the
+        # opening is enough to resolve "it", "the second one" and "why?".
+        limit = 320 if sender == "ASSISTANT" else 500
+        context_lines.append(f"{role}: {str(content)[:limit]}")
 
     if context_lines:
         context_text = "\n".join(context_lines)
@@ -351,56 +388,172 @@ def _safe_local_classification(
     message: str,
     conversation_context: list[dict] | None = None,
 ) -> dict:
-    """Conservative multilingual fallback used only when the intent LLM fails."""
-    text = (message or "").casefold()
+    """Rule-based fallback used when the intent LLM is unavailable, slow or invalid.
+
+    It understands Egyptian vocabulary (أوضة, فين, بكام, احسن...) and Arabizi. Unlike the
+    previous version it never turns an unknown message into "a hotel question about the
+    current hotel": with no recognisable hotel concept and no hotel topic in the chat it
+    returns UNCLEAR so the bot asks a natural clarifying question.
+    """
+    text = fold(message)
     context = conversation_context or []
-    arabic = bool(re.search(r"[\u0600-\u06ff]", text))
+    arabic = bool(re.search(r"[\u0600-\u06ff]", message or "")) or looks_like_arabizi(message)
+    language = "Arabic" if arabic else "English"
 
     def has(pattern: str) -> bool:
         return bool(re.search(pattern, text, flags=re.IGNORECASE))
 
-    arabic_hotel = r"\u0641\u0646\u062f\u0642|\u0631\u064a\u0643\u0633\u0648\u0633"
-    arabic_room = r"\u063a\u0631\u0641|\u062c\u0646\u0627\u062d|\u0641\u064a\u0644\u0627|\u0628\u0646\u062c\u0644\u0648|\u0627\u0646\u0648\u0627\u0639"
-    arabic_price = r"\u0633\u0639\u0631|\u0627\u0633\u0639\u0627\u0631|\u0623\u0633\u0639\u0627\u0631|\u062a\u0643\u0644\u0641|\u0628\u0643\u0627\u0645|\u0628\u0643\u0645|\u0643\u0627\u0645"
-    asks_for_branches = has(r"\b(?:branch(?:es)?|properties|locations)\b|\u0641\u0631\u0639|\u0641\u0631\u0648\u0639|\u0641\u0646\u0627\u062f\u0642")
-    follow_up = has(r"\b(?:it|its|there|that|those|them|what about|and the|the other|second)\b|\u0637\u064a\u0628|\u0628\u062a\u0627\u0639|\u0639\u0646\u062f\u0647|\u062f\u064a|\u062f\u0647")
-    previous_hotel_topic = any(
-        re.search(r"\b(?:hotel|rixos|room|rooms|suite|bungalow|price|cost|rate|stay)\b|" + arabic_hotel + "|" + arabic_room + "|" + arabic_price,
-                  str(item.get("content", "")).casefold())
-        for item in context[-6:]
+    room_words = (
+        r"غرف|غرفه|اوضه|اوض|اوضتين|جناح|اجنحه|فيلا|فيلات|بنجلو|سرير|سريرين|سراير|اسره|انواع|نوع|سعه|"
+        r"(?<![\w])(?:room|rooms|suite|suites|villa|bungalow|accommodation|bed|beds|bedroom|bedrooms|type|types|capacity|ghorfa|oda|ogha)(?![\w])"
+    )
+    hotel_words = r"فندق|فنادق|ريكسوس|منتجع|(?<![\w])(?:hotel|hotels|rixos|resort|fondo2)(?![\w])"
+    price_words = (
+        r"سعر|اسعار|تكلف|بكام|بكم|ب\s+كام|كام\s+(?:سعر|الليله|ليله|بالليله)|فلوس|حساب|ثمن|تكلفه|"
+        r"(?<![\w])(?:price|prices|cost|costs|rate|rates|how\s+much|bekam|se3r|sa3r)(?![\w])"
     )
     concepts = (
-        ("promotion", r"\b(?:promotions?|offers?|discounts?|deals?)\b|\u0639\u0631\u0636|\u062e\u0635\u0645"),
-        ("room", r"\b(?:room|rooms|suite|suites|villa|bungalow|accommodation|type|types)\b|" + arabic_room),
-        ("availability", r"\b(?:available|availability|vacancy|bookable)\b|\u0645\u062a\u0627\u062d|\u0645\u062a\u0648\u0641\u0631|\u0627\u0644\u062a\u0648\u0641\u0631"),
-        ("price", r"\b(?:price|prices|cost|costs|rate|rates|how much)\b|" + arabic_price),
-        ("facility", r"\b(?:facility|facilities|pool|beach|restaurant|spa|gym)\b|\u0645\u0631\u0627\u0641\u0642|\u0634\u0627\u0637\u0626|\u0645\u0633\u0628\u062d|\u0645\u0637\u0639\u0645"),
-        ("location", r"\b(?:where|address|location)\b|\u0627\u064a\u0646|\u0623\u064a\u0646|\u0639\u0646\u0648\u0627\u0646|\u0645\u0648\u0642\u0639"),
+        ("promotion", r"عرض|عروض|خصم|خصومات|اوفر|(?<![\w])(?:promotions?|offers?|discounts?|deals?)(?![\w])"),
+        ("transport", r"مطار|توصيل|مواصلات|ترانسفر|شاتل|استقبال\s+من|(?<![\w])(?:airport|transfer|transfers|shuttle|pickup|pick\s+up|taxi|transport|transportation)(?![\w])"),
+        ("booking", r"احجز|حجز|(?<![\w])(?:book|booking|reserve|reservation)(?![\w])"),
+        ("policy", r"سياس|حيوان|كلب|كلاب|قطط|تدخين|الغاء|إلغاء|عربون|تسجيل\s+(?:الدخول|دخول|الوصول|وصول|خروج|الخروج)|(?<![\w])(?:policy|policies|pets?|smoking|cancel\w*|refund|deposit|check\s*-?\s*in|check\s*-?\s*out)(?![\w])"),
+        ("room", room_words),
+        ("availability", r"متاح|متوفر|التوفر|فاضي|فاضيه|(?<![\w])(?:available|availability|vacancy|bookable)(?![\w])"),
+        ("price", price_words),
+        ("facility", r"مرافق|شاطي|مسبح|مطعم|مطاعم|كافيه|بار|بارات|سبا|جيم|نادي|خدمات|(?<![\w])(?:facility|facilities|pool|beach|restaurant|spa|gym|kids\s+club)(?![\w])"),
+        ("meal", r"وجبات|وجبه|اكل|الاكل|مطبخ|نباتي|حلال|جلوتين|حساسيه|دايت|(?<![\w])(?:vegan|vegetarian|halal|gluten|diet|menu)(?![\w])|فطار|افطار|غدا|عشاء|عشا(?!ن)|(?<![\w])(?:meal|meals|breakfast|dinner|board|all\s+inclusive)(?![\w])"),
+        ("contact", r"تليفون|هاتف|رقم|ايميل|بريد|واتساب|(?<![\w])(?:phone|email|contact|whatsapp)(?![\w])"),
+        ("location", r"فين|اين|عنوان|موقع|مكان|(?<![\w])(?:where|address|location|map|feen|fen)(?![\w])"),
     )
     explicit = next((name for name, pattern in concepts if has(pattern)), None)
-    in_scope = asks_for_branches or explicit is not None or has(r"\b(?:hotel|rixos)\b|" + arabic_hotel) or (follow_up and previous_hotel_topic)
-    language = "Arabic" if arabic else "English"
-    if not in_scope:
+    asks_for_branches = has(r"فرع|فروع|فنادق|(?<![\w])(?:branch|branches|properties|locations)(?![\w])|ال(?:اماكن|مدن)\s+اللي")
+    recommendation = has(r"احسن|افضل|انسب|ارشح|رشح|اختار|(?<![\w])(?:best|better|recommend|which\s+one|fro3|ahsan|a7san|afdal)(?![\w])")
+    follow_up = has(
+        r"(?<![\w])(?:طيب|طب|وكمان|وايه|و\s*ايه|ليه|لي|التاني|التانيه|الاول|الاولي|دي|ده|دول|فيه|فيها|عنده|عندهم|بتاع\w*|هو|هي)(?![\w])|"
+        r"(?<![\w])(?:what\s+about|and\s+the|how\s+about|why|the\s+other|second|its|there|them|those)(?![\w])"
+    )
+    previous_hotel_topic = any(
+        has_in(str(item.get("content", "")), hotel_words, room_words, price_words) for item in context[-6:]
+    ) if context else False
+
+    looks_unrelated = has(
+        r"(?<![\w])(?:poem|story|code|python|javascript|joke|recipe|weather|football)(?![\w])|"
+        r"قصيده|شعر|قصه|كود|نكته|طقس|وصفه|كوره"
+    )
+    clear_general_question = (
+        len(re.sub(r"[?؟.!،,]", " ", message or "").split()) >= 3
+        and (
+            message.rstrip().endswith(("?", "؟"))
+            or has(r"^(?:what|who|where|when|why|how|هل|ما|ماذا|من|اين|لماذا|كيف)\b")
+        )
+    )
+
+    # A clear off-topic request takes priority over incidental hotel words,
+    # such as "write a poem about a hotel".
+    if looks_unrelated:
         return {"intent": "GENERAL_QUESTION", "category": "OUT_OF_SCOPE", "language": language, "hotel_reference": "NONE"}
-    intent_by_concept = {
-        "promotion": "HOTEL_PROMOTION_INQUIRY", "room": "HOTEL_ROOM_INQUIRY",
-        "availability": "HOTEL_AVAILABILITY_INQUIRY", "price": "HOTEL_PRICE_INQUIRY",
-        "facility": "HOTEL_FACILITY_INQUIRY", "location": "HOTEL_LOCATION_INQUIRY",
-    }
-    if asks_for_branches:
+
+    spec = is_room_spec_request(message) or (mentions_room(message) and explicit in (None, "room"))
+    in_scope = (
+        asks_for_branches or explicit is not None or recommendation and (previous_hotel_topic or has(hotel_words)) or spec
+        or has(hotel_words) or (follow_up and previous_hotel_topic)
+    )
+    if not in_scope:
+        if clear_general_question or not (follow_up and previous_hotel_topic):
+            category = "OUT_OF_SCOPE" if clear_general_question else "UNCLEAR"
+            intent = "GENERAL_QUESTION" if clear_general_question else "UNCLEAR_INTENT"
+            return {"intent": intent, "category": category, "language": language, "hotel_reference": "NONE"}
+
+    if spec and explicit in (None, "room", "price", "availability"):
+        # Beds / bedrooms / guest counts are a room request; prices asked in the same
+        # sentence are answered by the room path, exactly as for plain room questions.
+        intent = "HOTEL_ROOM_INQUIRY"
+    elif recommendation and explicit in (None, "room", "facility") and not spec:
+        intent = "HOTEL_GENERAL_INQUIRY"
+    elif asks_for_branches and explicit in (None, "location"):
         intent = "HOTEL_BRANCH_LIST"
     elif explicit:
-        intent = intent_by_concept[explicit]
-    elif has(r"\b(?:phone|email|contact)\b|\u0647\u0627\u062a\u0641|\u062a\u0644\u064a\u0641\u0648\u0646|\u0628\u0631\u064a\u062f"):
-        intent = "HOTEL_CONTACT_INQUIRY"
+        intent = {
+            "promotion": "HOTEL_PROMOTION_INQUIRY", "room": "HOTEL_ROOM_INQUIRY",
+            "availability": "HOTEL_AVAILABILITY_INQUIRY", "price": "HOTEL_PRICE_INQUIRY",
+            "facility": "HOTEL_FACILITY_INQUIRY", "location": "HOTEL_LOCATION_INQUIRY",
+            "meal": "HOTEL_MEAL_INQUIRY", "contact": "HOTEL_CONTACT_INQUIRY", "transport": "HOTEL_TRANSPORTATION_INQUIRY", "policy": "HOTEL_POLICY_INQUIRY", "booking": "HOTEL_GENERAL_INQUIRY",
+        }[explicit]
+    elif follow_up and previous_hotel_topic:
+        intent = "HOTEL_GENERAL_INQUIRY"
     else:
         intent = "HOTEL_GENERAL_INQUIRY"
-    return {"intent": intent, "category": "HOTEL", "language": language,
-            "hotel_reference": "CURRENT" if follow_up or previous_hotel_topic else "NONE"}
+    demonstrative = has(r"(?<![\w])(?:ده|دي|دا|دة|هذا|هذه|نفسه|نفس\s+الفندق|this|that|same)(?![\w])")
+    names_hotel = has(hotel_words) and not demonstrative
+    return {
+        "intent": intent,
+        "category": "HOTEL",
+        "language": language,
+        "hotel_reference": "CURRENT" if (previous_hotel_topic and not recommendation and not names_hotel) else "NONE",
+    }
+
+
+def has_in(raw: str, *patterns: str) -> bool:
+    text = fold(raw)
+    return any(re.search(pattern, text, flags=re.IGNORECASE) for pattern in patterns)
+
+
+def _extract_json_object(raw: str) -> str:
+    """Tolerate code fences or a stray sentence around the JSON object."""
+    text = (raw or "").strip()
+    text = re.sub(r"^```(?:json)?|```$", "", text, flags=re.IGNORECASE | re.MULTILINE).strip()
+    start, end = text.find("{"), text.rfind("}")
+    return text[start:end + 1] if start != -1 and end > start else text
+
+
 async def classify_customer_message(
     message: str,
     conversation_context: list[dict] | None = None,
 ) -> dict:
+    started = perf_counter()
+    folded_message = fold(message)
+    branch_comparison = bool(re.search(
+        r"\b(?:best|better|recommend|cheapest|priciest|most\s+expensive|largest)\b|"
+        r"(?:افضل|احسن|ارشح|ارخص|اغلي|اكبر|اعلي\s+سعر|اقل\s+سعر)",
+        folded_message,
+    )) and bool(re.search(
+        r"\b(?:branch|branches|hotel|hotels|property|properties)\b|فرع|فروع|فنادق|فندق",
+        folded_message,
+    ))
+    if branch_comparison:
+        arabic = bool(re.search(r"[\u0600-\u06ff]", message or "")) or looks_like_arabizi(message)
+        classification = {
+            "intent": "HOTEL_GENERAL_INQUIRY",
+            "category": "HOTEL",
+            "language": "Arabic" if arabic else "English",
+            "hotel_reference": "NONE",
+        }
+        logger.info(
+            "intent_classification_complete source=local_branch_comparison duration_ms=%.1f intent=%s",
+            (perf_counter() - started) * 1000, classification["intent"],
+        )
+        return classification
+    # Clear room-feature/specification questions and explicit facility questions
+    # are cheap, deterministic classifications. Skip a slow planner call here;
+    # this especially prevents a hotel-wide "features" rule from stealing a
+    # question whose explicit subject is the room.
+    room_subject = mentions_room(message) and (
+        is_room_feature_question(message) or is_room_spec_request(message)
+    )
+    facility_subject = not mentions_room(message) and bool(re.search(
+        r"\b(?:hotel|facilities|facility|pool|swimming pool|gym|spa|restaurant|beach|kids club)\b|"
+        r"مرافق|الفندق.*(?:مسبح|حمام سباحة|شاطئ|مطعم|سبا|جيم)|"
+        r"(?:مسبح|حمام سباحة|شاطئ|مطعم|سبا|جيم).*(?:الفندق|عندكم|عندكو)",
+        fold(message),
+    ))
+    if room_subject or facility_subject:
+        classification = _safe_local_classification(message, conversation_context)
+        logger.info(
+            "intent_classification_complete source=local_rule duration_ms=%.1f intent=%s",
+            (perf_counter() - started) * 1000, classification.get("intent"),
+        )
+        return classification
+
     prompt = build_classification_prompt(
         message=message,
         conversation_context=conversation_context,
@@ -411,9 +564,14 @@ async def classify_customer_message(
             prompt=prompt,
             system_message=CLASSIFICATION_SYSTEM_MESSAGE,
             response_format="json",
+            # The answer is ~40 tokens. A small budget and a firm deadline keep a slow
+            # local model from burning the whole request before the real answer starts.
+            max_tokens=int(os.getenv("CLASSIFIER_MAX_TOKENS", "96")),
+            timeout_seconds=min(20.0, max(1.0, float(os.getenv("CLASSIFIER_TIMEOUT_SECONDS", "20")))),
+            purpose="intent_classification",
         )
 
-        data = json.loads(response_text)
+        data = json.loads(_extract_json_object(response_text))
 
         if not isinstance(data, dict):
             raise ValueError(
@@ -422,11 +580,15 @@ async def classify_customer_message(
 
         classification = _normalize_classification(data)
 
+        # Arabic typed in Latin letters is still Arabic.
+        if classification["language"] != "Arabic" and looks_like_arabizi(message):
+            classification["language"] = "Arabic"
+
         # A named room is the subject of a room-feature question, even when
         # the feature itself is also a hotel facility (for example a pool).
         if (
             classification["intent"] == "HOTEL_FACILITY_INQUIRY"
-            and re.search(r"\brooms?\b|غرف|الغرف|غرفة", message.casefold())
+            and (re.search(r"\brooms?\b|غرف|الغرف|غرفة|اوضة|أوضة|اوضه|أوضه", message.casefold()) or is_room_spec_request(message))
         ):
             logger.info("classifier_intent_corrected reason=explicit_room_feature_question")
             classification["intent"] = "HOTEL_ROOM_INQUIRY"
@@ -445,12 +607,45 @@ async def classify_customer_message(
                 logger.info("classifier_hotel_reference_corrected reason=not_an_explicit_other_hotel_request")
                 classification["hotel_reference"] = "NONE"
 
+        # Protect clear hotel questions and contextual follow-ups from an
+        # over-broad OUT_OF_SCOPE model label. The local understanding rules
+        # promote only messages they can route to a hotel intent; explicit
+        # creative-writing intents remain out of scope.
+        if (
+            classification["category"] == "OUT_OF_SCOPE"
+            and classification["intent"] not in {"WRITE_POEM", "WRITE_STORY", "WRITE_CODE", "WRITE_AD"}
+        ):
+            local = _safe_local_classification(message, conversation_context)
+            independent_question = (
+                len(re.sub(r"[?؟.!،,]", " ", message or "").split()) >= 3
+                and bool(re.search(r"^(?:what|who|where|when|why|how|هل|ما|ماذا|من|اين|لماذا|كيف)\b", fold(message)))
+            )
+            explicit_hotel_topic = bool(re.search(
+                r"\b(?:hotel|hotels|rixos|resort)\b|فندق|فنادق|ريكسوس|منتجع",
+                fold(message),
+            ))
+            if local["category"] == "HOTEL" and (
+                local["intent"] != "HOTEL_GENERAL_INQUIRY"
+                or explicit_hotel_topic
+                or not independent_question
+            ):
+                local["language"] = classification["language"]
+                classification = local
+
+        logger.info("intent_classification_complete source=ollama duration_ms=%.1f intent=%s",
+                    (perf_counter() - started) * 1000, classification.get("intent"))
         return classification
 
     except (ValueError, TypeError, json.JSONDecodeError):
         logger.exception("LLM intent/context understanding returned invalid structured data.")
-        return _safe_local_classification(message, conversation_context)
+        classification = _safe_local_classification(message, conversation_context)
+        logger.info("intent_classification_complete source=local_fallback duration_ms=%.1f intent=%s",
+                    (perf_counter() - started) * 1000, classification.get("intent"))
+        return classification
 
     except Exception:
         logger.exception("LLM intent/context understanding failed.")
-        return _safe_local_classification(message, conversation_context)
+        classification = _safe_local_classification(message, conversation_context)
+        logger.info("intent_classification_complete source=local_fallback duration_ms=%.1f intent=%s",
+                    (perf_counter() - started) * 1000, classification.get("intent"))
+        return classification

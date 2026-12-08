@@ -34,6 +34,8 @@ class HotelFacility(Base):
     )
 
     category: Mapped[str | None] = mapped_column(String(80))
+    name_ar: Mapped[str | None] = mapped_column(String(150))
+    description_ar: Mapped[str | None] = mapped_column(Text)
     data_status: Mapped[str] = mapped_column(String(20), nullable=False, default="SAMPLE")
 
     is_active: Mapped[bool] = mapped_column(
