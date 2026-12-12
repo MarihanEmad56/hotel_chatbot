@@ -1,3 +1,4 @@
+
 """Regression tests for the behaviours seen in the real browser.
 
 The older tests monkeypatch ``classify_customer_message`` and ``try_generate_grounded_reply``,
@@ -67,7 +68,12 @@ def test_social_messages_are_detected(text, act):
 
 
 @pytest.mark.parametrize("text", [
-    "تمام", "ok", "عايز اوضة", "شكرا، طب والأسعار كام؟", "اهلا عايز اوضة لـ 4 افراد", "ايه الفرق بين الغرف",
+    "تمام، عايز اوضة",
+    "ok, I want a room",
+    "عايز اوضة",
+    "شكرا، طب والأسعار كام؟",
+    "اهلا عايز اوضة لـ 4 افراد",
+    "ايه الفرق بين الغرف",
 ])
 def test_real_requests_are_not_social(text):
     assert detect_social_act(text) is None

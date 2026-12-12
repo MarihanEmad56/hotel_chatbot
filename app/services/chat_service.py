@@ -2616,6 +2616,78 @@ async def generate_facility_reply(
 # 13. Hotel information replies
 # =========================================================
 
+
+async def fetch_scoped_rag_evidence(
+    db: Session,
+    message: str,
+    hotel,
+    booking_context: dict | None = None,
+    *,
+    max_evidence: int = 5,
+) -> list[dict]:
+    """Retrieve descriptive RAG passages scoped to one confirmed hotel.
+
+    Uses the latest message plus booking_context to decide explicit vs inherited
+    hotel/city scope. Returns only evidence whose hotel_id (and city_id when
+    present) match the resolved property. Intended for descriptive knowledge
+    only — never as a source of prices, availability, capacity, or other
+    structured SQL facts.
+    """
+    mentioned_hotel = find_hotel_in_message(db, message)
+    mentioned_city = find_city_in_message(db, message)
+    explicit_hotel_id = (
+        hotel.id if mentioned_hotel is not None and mentioned_hotel.id == hotel.id else None
+    )
+    explicit_city_id = (
+        mentioned_city.id if mentioned_city is not None and mentioned_city.id == hotel.city_id else None
+    )
+    # A city-only request may resolve to one branch in the dispatcher.
+    # Pin retrieval to that resolved branch as well as the explicitly
+    # requested city so sibling hotels cannot enter its evidence set.
+    if explicit_hotel_id is None and explicit_city_id is not None:
+        explicit_hotel_id = hotel.id
+    context_hotel_id = None
+    context_city_id = None
+    if explicit_hotel_id is None and explicit_city_id is None:
+        saved_hotel_id = (booking_context or {}).get("current_hotel_id")
+        saved_city_id = (booking_context or {}).get("current_city_id")
+        if saved_hotel_id is not None and str(saved_hotel_id) == str(hotel.id):
+            context_hotel_id = hotel.id
+            context_city_id = hotel.city_id
+        elif saved_city_id is not None and str(saved_city_id) == str(hotel.city_id):
+            context_city_id = hotel.city_id
+        else:
+            # A hotel resolved by the dispatcher is still a hard scope,
+            # even when older clients do not supply booking context.
+            context_hotel_id = hotel.id
+
+    try:
+        retrieved = await retrieve_evidence(
+            message,
+            explicit_hotel_id=explicit_hotel_id,
+            explicit_city_id=explicit_city_id,
+            context_hotel_id=context_hotel_id,
+            context_city_id=context_city_id,
+            max_evidence=max_evidence,
+        )
+    except Exception as error:
+        # RAG is an optional descriptive fallback. An unavailable index
+        # must leave the existing SQL-backed answer path usable.
+        logger.warning(
+            "hotel_rag_evidence_unavailable reason=%s hotel_id=%s",
+            type(error).__name__, hotel.id,
+        )
+        return []
+
+    # Defense in depth: only attach evidence that belongs to this resolved
+    # property and its city, even if an index entry has bad metadata.
+    return [
+        item for item in retrieved
+        if str(item.get("hotel_id")) == str(hotel.id)
+        and (item.get("city_id") is None or str(item.get("city_id")) == str(hotel.city_id))
+    ]
+
+
 async def generate_hotel_information_reply(
     db: Session,
     message: str,
@@ -2698,61 +2770,11 @@ async def generate_hotel_information_reply(
         )
 
     if intent in descriptive_intents and not sql_descriptive_data:
-        # Resolve scope from the latest user turn first. The chat dispatcher
-        # has already selected `hotel`; these lookups only determine whether
-        # that selection came from a current explicit mention or context.
-        mentioned_hotel = find_hotel_in_message(db, message)
-        mentioned_city = find_city_in_message(db, message)
-        explicit_hotel_id = (
-            hotel.id if mentioned_hotel is not None and mentioned_hotel.id == hotel.id else None
+        # Single scoped retrieval path: booking_context + message resolve the
+        # hotel/city hard scope; only matching descriptive passages are attached.
+        scoped_evidence = await fetch_scoped_rag_evidence(
+            db, message, hotel, booking_context, max_evidence=5,
         )
-        explicit_city_id = (
-            mentioned_city.id if mentioned_city is not None and mentioned_city.id == hotel.city_id else None
-        )
-        # A city-only request may resolve to one branch in the dispatcher.
-        # Pin retrieval to that resolved branch as well as the explicitly
-        # requested city so sibling hotels cannot enter its evidence set.
-        if explicit_hotel_id is None and explicit_city_id is not None:
-            explicit_hotel_id = hotel.id
-        context_hotel_id = None
-        context_city_id = None
-        if explicit_hotel_id is None and explicit_city_id is None:
-            saved_hotel_id = (booking_context or {}).get("current_hotel_id")
-            saved_city_id = (booking_context or {}).get("current_city_id")
-            if saved_hotel_id is not None and str(saved_hotel_id) == str(hotel.id):
-                context_hotel_id = hotel.id
-                context_city_id = hotel.city_id
-            elif saved_city_id is not None and str(saved_city_id) == str(hotel.city_id):
-                context_city_id = hotel.city_id
-            else:
-                # A hotel resolved by the dispatcher is still a hard scope,
-                # even when older clients do not supply booking context.
-                context_hotel_id = hotel.id
-
-        try:
-            retrieved = await retrieve_evidence(
-                message,
-                explicit_hotel_id=explicit_hotel_id,
-                explicit_city_id=explicit_city_id,
-                context_hotel_id=context_hotel_id,
-                context_city_id=context_city_id,
-                max_evidence=5,
-            )
-        except Exception as error:
-            # RAG is an optional descriptive fallback. An unavailable index
-            # must leave the existing SQL-backed answer path usable.
-            logger.warning(
-                "hotel_rag_evidence_unavailable reason=%s hotel_id=%s",
-                type(error).__name__, hotel.id,
-            )
-            retrieved = []
-        # Defense in depth: only attach evidence that belongs to this resolved
-        # property and its city, even if an index entry has bad metadata.
-        scoped_evidence = [
-            item for item in retrieved
-            if str(item.get("hotel_id")) == str(hotel.id)
-            and (item.get("city_id") is None or str(item.get("city_id")) == str(hotel.city_id))
-        ]
         if scoped_evidence:
             hotel_content["rag_evidence"] = scoped_evidence
     restaurant_match = rank_entities(
@@ -4497,6 +4519,20 @@ def generate_hotel_recommendation_reply(
     if prefs.criterion == "VIEW_UNSPECIFIED":
         return ("تقصد الإطلالة البحرية ولا إطلالة الحديقة؟" if arabic
                 else "Do you mean a sea view or a garden view?")
+
+    has_preferences = any((
+        prefs.family,
+        prefs.couple,
+        prefs.pool,
+        prefs.sea,
+        prefs.budget,
+        prefs.luxury,
+        prefs.size,
+        prefs.facilities,
+        bool(prefs.guests),
+        bool(prefs.unsupported),
+    ))
+
     metrics = [_hotel_recommendation_metrics(db, hotel) for hotel in hotels]
     _score_hotels(metrics, prefs)
     if prefs.family:
@@ -4525,7 +4561,7 @@ def generate_hotel_recommendation_reply(
         if not any(row.get("criterion_value") is not None for row in metrics):
             return ("مش عندي بيانات مسجلة كفاية للمقارنة بالمعيار ده." if arabic
                     else "I do not have enough recorded data to compare on that criterion.")
-    elif prefs.criterion == "BEST_OVERALL":
+    elif prefs.criterion == "BEST_OVERALL"and not has_preferences:
         # "Best overall" has no objective winner in the available records.
         # Keep every active branch and explain the trade-offs instead of using
         # the largest average room area as an unstated universal preference.
@@ -4649,7 +4685,7 @@ def generate_hotel_recommendation_reply(
             return f"الفرع رقم {selected_rank + 1} في المقارنة هو {name}. {details}.\n" + line(chosen)
         return f"Branch {selected_rank + 1} in the comparison is {name}. {details}.\n" + line(chosen)
 
-    if prefs.criterion == "BEST_OVERALL":
+    if prefs.criterion == "BEST_OVERALL"and not has_preferences:
         if arabic:
             return "مفيش فرع أفضل مطلقًا من البيانات المتاحة؛ الاختيار يعتمد على أولوياتك. دي مقارنة الفروع النشطة حسب المعلومات المسجلة:\n" + "\n".join(line(row) for row in metrics)
         return "There is no universal best branch in the available data; it depends on your priorities. Here is a comparison of the active branches using recorded information:\n" + "\n".join(line(row) for row in metrics)
@@ -4657,9 +4693,16 @@ def generate_hotel_recommendation_reply(
     if arabic:
         lead = f"لو بتدور على {' و'.join(wants)}، " if wants else ""
         if prefs.unsupported:
-            missing = {"cleanliness": "النضافة", "reviews": "تقييمات النزلاء", "service": "مستوى الخدمة"}
-            lead = ("للأسف " + " و".join(missing[k] for k in prefs.unsupported)
-                    + "\u0644\u0627 \u062a\u062a\u0648\u0641\u0631 \u0644\u062f\u064a \u0628\u064a\u0627\u0646\u0627\u062a \u0645\u0648\u062b\u0648\u0642\u0629 \u0644\u0644\u0627\u0639\u062a\u0645\u0627\u062f \u0639\u0644\u064a\u0647\u0627. \u0644\u0643\u0646 \u062d\u0633\u0628 \u0627\u0644\u0645\u0633\u062c\u0644 \u0641\u0639\u0644\u064b\u0627، " + lead)
+            missing = {
+                "cleanliness": "النضافة",
+                "reviews": "تقييمات النزلاء",
+                "service": "مستوى الخدمة",
+            }
+            lead = (
+                "للأسف " + " و".join(missing[k] for k in prefs.unsupported)
+                + " مش مسجلة عندي، ومفيش بيانات موثوقة للاعتماد عليها. "
+                + "لكن حسب المسجل فعلًا، " + lead
+            )
         head = f"{lead}أرشحلك {name}" + (f" لأن {'، '.join(reasons[:3])}." if reasons else " حسب البيانات المسجلة.")
         lines = [head]
         if others:
@@ -5254,16 +5297,6 @@ async def _run_pipeline(db, message, conversation, customer_message, conversatio
         classification["category"] = "HOTEL"
         if spec_followup_turn:
             classification["hotel_reference"] = "CURRENT"
-    if (
-        not social_act
-        and classification.get("intent") == "HOTEL_ROOM_INQUIRY"
-        and classification.get("hotel_reference") == "NONE"
-        and turn_booking_context.get("current_hotel_id") is not None
-        and explicit_city_for_turn is None
-        and find_hotel_in_message(db, message) is None
-    ):
-        classification["hotel_reference"] = "CURRENT"
-
     # Short, context-dependent property questions are routed from the saved
     # entity state before a generic/branch-list classifier label can discard it.
     active_hotel = None
@@ -5272,6 +5305,18 @@ async def _run_pipeline(db, message, conversation, customer_message, conversatio
         active_hotel = get_hotel_by_id(db, int(active_hotel_id))
     explicit_hotel = find_hotel_in_message(db, message)
     explicit_city = explicit_city_for_turn
+
+    # A new room-spec request without an explicit hotel or city is global.
+    # Only a genuine spec follow-up may inherit the current hotel.
+    global_room_spec_search = bool(
+        not social_act
+        and classification.get("intent") == "HOTEL_ROOM_INQUIRY"
+        and not parse_room_requirements(message).is_empty()
+        and explicit_hotel is None
+        and explicit_city is None
+        and not spec_followup_turn
+    )
+
     global_branch_comparison = (
         is_hotel_recommendation_request(message)
         and explicit_hotel is None
@@ -5284,6 +5329,7 @@ async def _run_pipeline(db, message, conversation, customer_message, conversatio
     )
     can_reuse_active_hotel = bool(
         active_hotel is not None
+        and not global_room_spec_search
         and explicit_hotel is None
         and (
             explicit_city is None
@@ -5717,6 +5763,7 @@ async def _run_pipeline(db, message, conversation, customer_message, conversatio
 
             if (hotel is None and brand_name is None and not requested_city_matches
                     and not global_branch_comparison and not comparison_followup
+                    and not global_room_spec_search
                     and explicitly_mentioned_city is None):
 
                 previous_brand = find_brand_in_conversation(
@@ -5734,7 +5781,8 @@ async def _run_pipeline(db, message, conversation, customer_message, conversatio
             # -------------------------------------------------
 
             if (hotel is None and brand_name is not None and explicitly_mentioned_city is None
-                    and not global_branch_comparison and not comparison_followup):
+                    and not global_branch_comparison and not comparison_followup
+                    and not global_room_spec_search):
 
                 previous_hotel = find_hotel_in_conversation(
                     db=db,

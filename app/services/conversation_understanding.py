@@ -151,6 +151,7 @@ def detect_social_act(message: str | None) -> str | None:
     when the preceding assistant turn asked the customer to confirm something.
     """
     text = fold(message)
+
     if not text or len(text.split()) > 9:
         return None
     found: list[str] = []
@@ -233,13 +234,13 @@ _BED_KINDS = (
 
 @dataclass
 class RoomRequirements:
-    bedrooms: int | None = None     # غرف النوم
-    beds: int | None = None         # عدد الأسرّة
-    bed_kind: str | None = None     # king / twin / double / queen / single
-    guests: int | None = None       # السعة المطلوبة (إجمالي الأفراد)
+    bedrooms: int | None = None
+    beds: int | None = None
+    bed_kind: str | None = None
+    guests: int | None = None
     adults: int | None = None
     children: int | None = None
-    view: str | None = None         # sea / garden / pool
+    view: str | None = None
     private_pool: bool = False
 
     def is_empty(self) -> bool:
@@ -276,7 +277,7 @@ def parse_room_requirements(message: str | None) -> RoomRequirements:
     if not text:
         return req
 
-    # -- bedrooms (غرف النوم) ------------------------------------------------
+    # -- bedrooms ------------------------------------------------------------
     if re.search(r"(?<![\w])(?:غرفتين|غرفتان|اوضتين|اوضتان)\s+نوم", text):
         req.bedrooms = 2
     else:
@@ -288,7 +289,7 @@ def parse_room_requirements(message: str | None) -> RoomRequirements:
         if req.bedrooms is None and re.search(r"(?<![\w])(?:غرفه|اوضه)\s+نوم\s+(?:واحده|واحد|وحده)", text):
             req.bedrooms = 1
 
-    # -- beds (الأسرّة) ---------------------------------------------------------
+    # -- beds ----------------------------------------------------------------
     if re.search(r"(?<![\w])[بل]?(?:سريرين|سريران)(?![\w])", text):
         req.beds = 2
     else:
@@ -304,20 +305,15 @@ def parse_room_requirements(message: str | None) -> RoomRequirements:
             break
     single_bed_count = bool(re.search(r"(?<![\w])single\s+bed(?![\w])", text))
     if req.beds is None and single_bed_count:
-        # "Single bed" expresses one bed; "single room" alone must not become
-        # a bed-count requirement.
         req.beds = 1
     if single_bed_count and req.bed_kind == "single":
-        # Here "single bed" is a count phrase, not a single-size bed filter.
         req.bed_kind = None
     if req.beds is None and re.search(r"(?<![\w])(?:ب)?سرير(?![\w])", text):
-        # Arabic singular "bed" (including colloquial "بسرير"). The plural
-        # forms سريرين / سريران do not match this word boundary.
         req.beds = 1
     if req.bed_kind == "twin" and req.beds is None:
         req.beds = 2
 
-    # -- guests / maximum capacity (السعة) ----------------------------------
+    # -- guests / maximum capacity ------------------------------------------
     req.guests = (
         _first_number(rf"{_PFX}{_NUM}\s*{_PERSON}(?![\w])", text)
         or _first_number(rf"(?<![\w])(?:احنا|we\s+are|we\s+re|party\s+of|group\s+of|family\s+of|عيله\s+من|عائله\s+من|مجموعه\s+من|عددنا)\s*{_NUM}(?![\w])", text)
@@ -335,7 +331,7 @@ def parse_room_requirements(message: str | None) -> RoomRequirements:
         elif re.search(r"(?<![\w])(?:و|مع|plus|and|with)\s*(?:طفل|ولد|بنت|child|kid)(?![\w])", text):
             req.children = 1
     if req.adults and req.children is not None:
-        req.guests = req.adults + req.children  # "2 adults and 2 children" means 4 guests
+        req.guests = req.adults + req.children
     if req.guests is None and re.search(
         r"(?<![\w])(?:لوحدي|وحدي|solo|alone|by\s+myself|just\s+me|single\s+traveller|single\s+traveler|"
         r"ل?(?:شخص|فرد|ضيف|نفر)\s+واحد)(?![\w])",
@@ -349,7 +345,7 @@ def parse_room_requirements(message: str | None) -> RoomRequirements:
     ):
         req.guests = 2
 
-    # -- view / private pool ------------------------------------------------
+    # -- view / private pool -------------------------------------------------
     if re.search(r"(?<![\w])[بل]?(?:مسبح|حمام\s+سباحه|بيسين)\s+(?:خاص|خصوصي)(?![\w])|private\s+(?:swimming\s+)?pool", text):
         req.private_pool = True
     if re.search(r"(?:علي|على|اطلاله|مطله?|تطل|مواجه\w*|view)\s*(?:علي|على)?\s*(?:ال)?(?:بحر|sea|ocean)|(?:بحر\w*|sea|ocean)\s+view|sea\s*view", text):
@@ -359,7 +355,6 @@ def parse_room_requirements(message: str | None) -> RoomRequirements:
     elif re.search(r"(?:اطلاله|مطله?|تطل)\s*(?:علي|على)?\s*(?:ال)?(?:مسبح|pool)|pool\s+view", text):
         req.view = "pool"
     elif re.search(r"(?<![\w])(?:ع|على)\s+(?:ال)?(?:جنينه|حديقه)(?![\w])", text):
-        # Common Egyptian shorthand: "ع الجنينة" means garden-facing.
         req.view = "garden"
     return req
 
@@ -483,7 +478,7 @@ def _view_matches(room: Any, view: str) -> bool | None:
 class RoomMatch:
     room: Any
     satisfied: list[str] = field(default_factory=list)
-    mismatches: list[tuple[str, Any, Any]] = field(default_factory=list)  # (dimension, wanted, actual)
+    mismatches: list[tuple[str, Any, Any]] = field(default_factory=list)
     unknown: list[str] = field(default_factory=list)
     distance: float = 0.0
 
@@ -584,7 +579,6 @@ def search_rooms_by_requirements(rooms: Iterable[Any], req: RoomRequirements, ne
     possible = [m for m in matches if m.possible]
     rest = sorted(
         (m for m in matches if m.mismatches),
-        # accessible rooms are not a sensible "closest alternative" unless the guest asked for one
         key=lambda m: (m.distance, "accessible" in str(getattr(m.room, "name", "")).casefold(), -len(m.satisfied), str(getattr(m.room, "name", ""))),
     )
     near = rest[:near_limit] if not exact and not possible else []
@@ -622,7 +616,6 @@ def describe_requirements(req: RoomRequirements, arabic: bool) -> str:
     if req.view: parts.append(_VIEW_EN[req.view])
     if req.private_pool: parts.append("a private pool")
     return ", ".join(parts)
-
 
 
 _VIEW_TRANSLATIONS_AR = (
@@ -854,7 +847,7 @@ class RecommendationPreferences:
     size: bool = False
     facilities: bool = False
     guests: int | None = None
-    unsupported: list[str] = field(default_factory=list)  # criteria the database does not hold
+    unsupported: list[str] = field(default_factory=list)
     criterion: ComparisonCriterion | None = None
 
 
@@ -877,7 +870,6 @@ def parse_recommendation_preferences(message: str | None) -> RecommendationPrefe
     elif re.search(r"\b(?:largest|most spacious|biggest rooms?)\b|(?:اكبر|اوسع|مساحه الغرف)", text):
         prefs.criterion = ComparisonCriterion.BEST_ROOM_SIZE
     elif re.search(r"(?:عايله|عايلات)", text):
-        # fold() maps Arabic hamza-on-ya to ya, so العائلات becomes العايلات.
         prefs.criterion = ComparisonCriterion.BEST_FAMILY
     elif re.search(r"\b(?:best for families|family branches?)\b|(?:عائله|عائلات|اسره)", text):
         prefs.criterion = ComparisonCriterion.BEST_FAMILY
@@ -915,5 +907,6 @@ def parse_recommendation_preferences(message: str | None) -> RecommendationPrefe
 def stable_choice(options: list[str], seed_text: str, salt: int = 0) -> str:
     """Pick a variant deterministically so the same user gets variety but tests stay stable."""
     return options[(zlib.crc32((seed_text or "").encode("utf-8")) + salt) % len(options)]
+
 
 difference_text = _difference_text

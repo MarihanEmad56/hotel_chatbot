@@ -18,7 +18,6 @@ def _get_attribute(
     """
     Read a value from either a dictionary or an object.
     """
-
     if source is None:
         return default
 
@@ -32,7 +31,6 @@ def _serialize_value(value: Any) -> Any:
     """
     Convert common Python values into JSON-compatible values.
     """
-
     if isinstance(value, (datetime, date)):
         return value.isoformat()
 
@@ -81,8 +79,13 @@ def serialize_hotel(hotel: Any) -> dict | None:
         else _get_attribute(hotel, "city")
     )
 
+    city_id = _get_attribute(hotel, "city_id")
+    if city_id is None and city is not None and not isinstance(city, str):
+        city_id = _get_attribute(city, "id")
+
     return {
         "id": _serialize_value(_get_attribute(hotel, "id")),
+        "city_id": _serialize_value(city_id),
         "name": _serialize_value(_get_attribute(hotel, "name")),
         "brand": _serialize_value(brand_name),
         "city": _serialize_value(city_name),
@@ -94,19 +97,62 @@ def serialize_hotel(hotel: Any) -> dict | None:
         "google_maps_url": _serialize_value(
             _get_attribute(hotel, "google_maps_url")
         ),
-        "official_website_url": _serialize_value(_get_attribute(hotel, "official_website_url") or _get_attribute(profile, "website_url")),
-        "sample_contacts": _serialize_value(_get_attribute(hotel, "sample_contacts", [])),
-        "description": _serialize_value(_get_attribute(profile, "description") or _get_attribute(hotel, "description")),
-        "hotel_category": _serialize_value(_get_attribute(profile, "hotel_category") or _get_attribute(hotel, "hotel_category")),
-        "star_rating": _serialize_value(_get_attribute(profile, "star_rating") or _get_attribute(hotel, "star_rating")),
-        "highlights": _serialize_value(_get_attribute(profile, "highlights", _get_attribute(hotel, "highlights", []))),
-        "check_in_time": _serialize_value(_get_attribute(profile, "check_in_time") or _get_attribute(hotel, "check_in_time")),
-        "check_out_time": _serialize_value(_get_attribute(profile, "check_out_time") or _get_attribute(hotel, "check_out_time")),
-        "reception_hours": _serialize_value(_get_attribute(profile, "reception_hours") or _get_attribute(hotel, "reception_hours")),
-        "accessibility_information": _serialize_value(_get_attribute(profile, "accessibility_information") or _get_attribute(hotel, "accessibility_information")),
-        "service_information": _serialize_value(_get_attribute(profile, "service_information") or _get_attribute(hotel, "service_information")),
-        "data_status": _serialize_value(_get_attribute(hotel, "data_status", "UNVERIFIED")),
-        "profile_data_status": _serialize_value(_get_attribute(profile, "data_status", _get_attribute(hotel, "profile_data_status", "UNVERIFIED"))),
+        "official_website_url": _serialize_value(
+            _get_attribute(hotel, "official_website_url")
+            or _get_attribute(profile, "website_url")
+        ),
+        "sample_contacts": _serialize_value(
+            _get_attribute(hotel, "sample_contacts", [])
+        ),
+        "description": _serialize_value(
+            _get_attribute(profile, "description")
+            or _get_attribute(hotel, "description")
+        ),
+        "hotel_category": _serialize_value(
+            _get_attribute(profile, "hotel_category")
+            or _get_attribute(hotel, "hotel_category")
+        ),
+        "star_rating": _serialize_value(
+            _get_attribute(profile, "star_rating")
+            or _get_attribute(hotel, "star_rating")
+        ),
+        "highlights": _serialize_value(
+            _get_attribute(
+                profile,
+                "highlights",
+                _get_attribute(hotel, "highlights", []),
+            )
+        ),
+        "check_in_time": _serialize_value(
+            _get_attribute(profile, "check_in_time")
+            or _get_attribute(hotel, "check_in_time")
+        ),
+        "check_out_time": _serialize_value(
+            _get_attribute(profile, "check_out_time")
+            or _get_attribute(hotel, "check_out_time")
+        ),
+        "reception_hours": _serialize_value(
+            _get_attribute(profile, "reception_hours")
+            or _get_attribute(hotel, "reception_hours")
+        ),
+        "accessibility_information": _serialize_value(
+            _get_attribute(profile, "accessibility_information")
+            or _get_attribute(hotel, "accessibility_information")
+        ),
+        "service_information": _serialize_value(
+            _get_attribute(profile, "service_information")
+            or _get_attribute(hotel, "service_information")
+        ),
+        "data_status": _serialize_value(
+            _get_attribute(hotel, "data_status", "UNVERIFIED")
+        ),
+        "profile_data_status": _serialize_value(
+            _get_attribute(
+                profile,
+                "data_status",
+                _get_attribute(hotel, "profile_data_status", "UNVERIFIED"),
+            )
+        ),
     }
 
 
@@ -133,8 +179,12 @@ def serialize_features(features: Any) -> list[dict]:
             "description": _serialize_value(
                 _get_attribute(feature, "description")
             ),
-            "category": _serialize_value(_get_attribute(feature, "category")),
-            "data_status": _serialize_value(_get_attribute(feature, "data_status", "UNVERIFIED")),
+            "category": _serialize_value(
+                _get_attribute(feature, "category")
+            ),
+            "data_status": _serialize_value(
+                _get_attribute(feature, "data_status", "UNVERIFIED")
+            ),
         })
 
     return serialized
@@ -155,18 +205,42 @@ def serialize_room(room: Any) -> dict | None:
         "description": _serialize_value(
             _get_attribute(room, "description")
         ),
-        "description_ar": _serialize_value(_get_attribute(room, "description_ar")),
-        "comparison_description": _serialize_value(_get_attribute(room, "comparison_description")),
-        "comparison_description_ar": _serialize_value(_get_attribute(room, "comparison_description_ar")),
-        "pool_access_type": _serialize_value(_get_attribute(room, "pool_access_type")),
-        "pool_access_details": _serialize_value(_get_attribute(room, "pool_access_details")),
-        "pool_access_details_ar": _serialize_value(_get_attribute(room, "pool_access_details_ar")),
-        "indoor_amenities": _serialize_value(_get_attribute(room, "indoor_amenities", [])),
-        "outdoor_amenities": _serialize_value(_get_attribute(room, "outdoor_amenities", [])),
-        "family_features": _serialize_value(_get_attribute(room, "family_features", [])),
-        "distinguishing_features": _serialize_value(_get_attribute(room, "distinguishing_features", [])),
-        "data_source_reference": _serialize_value(_get_attribute(room, "data_source_reference")),
-        "verified_at": _serialize_value(_get_attribute(room, "verified_at")),
+        "description_ar": _serialize_value(
+            _get_attribute(room, "description_ar")
+        ),
+        "comparison_description": _serialize_value(
+            _get_attribute(room, "comparison_description")
+        ),
+        "comparison_description_ar": _serialize_value(
+            _get_attribute(room, "comparison_description_ar")
+        ),
+        "pool_access_type": _serialize_value(
+            _get_attribute(room, "pool_access_type")
+        ),
+        "pool_access_details": _serialize_value(
+            _get_attribute(room, "pool_access_details")
+        ),
+        "pool_access_details_ar": _serialize_value(
+            _get_attribute(room, "pool_access_details_ar")
+        ),
+        "indoor_amenities": _serialize_value(
+            _get_attribute(room, "indoor_amenities", [])
+        ),
+        "outdoor_amenities": _serialize_value(
+            _get_attribute(room, "outdoor_amenities", [])
+        ),
+        "family_features": _serialize_value(
+            _get_attribute(room, "family_features", [])
+        ),
+        "distinguishing_features": _serialize_value(
+            _get_attribute(room, "distinguishing_features", [])
+        ),
+        "data_source_reference": _serialize_value(
+            _get_attribute(room, "data_source_reference")
+        ),
+        "verified_at": _serialize_value(
+            _get_attribute(room, "verified_at")
+        ),
         "accommodation_type": _serialize_value(
             _get_attribute(room, "accommodation_type")
         ),
@@ -197,16 +271,36 @@ def serialize_room(room: Any) -> dict | None:
         "has_terrace": _serialize_value(
             _get_attribute(room, "has_terrace")
         ),
-        "bathroom_count": _serialize_value(_get_attribute(room, "bathroom_count")),
-        "max_occupancy": _serialize_value(_get_attribute(room, "max_occupancy")),
-        "has_living_area": _serialize_value(_get_attribute(room, "has_living_area")),
-        "has_dining_area": _serialize_value(_get_attribute(room, "has_dining_area")),
-        "has_kitchenette": _serialize_value(_get_attribute(room, "has_kitchenette")),
-        "has_private_pool": _serialize_value(_get_attribute(room, "has_private_pool")),
-        "smoking_policy": _serialize_value(_get_attribute(room, "smoking_policy")),
-        "accessibility_information": _serialize_value(_get_attribute(room, "accessibility_information")),
-        "included_services": _serialize_value(_get_attribute(room, "included_services", [])),
-        "data_status": _serialize_value(_get_attribute(room, "data_status", "UNVERIFIED")),
+        "bathroom_count": _serialize_value(
+            _get_attribute(room, "bathroom_count")
+        ),
+        "max_occupancy": _serialize_value(
+            _get_attribute(room, "max_occupancy")
+        ),
+        "has_living_area": _serialize_value(
+            _get_attribute(room, "has_living_area")
+        ),
+        "has_dining_area": _serialize_value(
+            _get_attribute(room, "has_dining_area")
+        ),
+        "has_kitchenette": _serialize_value(
+            _get_attribute(room, "has_kitchenette")
+        ),
+        "has_private_pool": _serialize_value(
+            _get_attribute(room, "has_private_pool")
+        ),
+        "smoking_policy": _serialize_value(
+            _get_attribute(room, "smoking_policy")
+        ),
+        "accessibility_information": _serialize_value(
+            _get_attribute(room, "accessibility_information")
+        ),
+        "included_services": _serialize_value(
+            _get_attribute(room, "included_services", [])
+        ),
+        "data_status": _serialize_value(
+            _get_attribute(room, "data_status", "UNVERIFIED")
+        ),
     }
 
 
@@ -330,12 +424,24 @@ def serialize_prices(prices: Any) -> list[dict]:
                 "requires_prepayment": _serialize_value(
                     _get_attribute(rate_plan, "requires_prepayment")
                 ),
-                "minimum_stay_nights": _serialize_value(_get_attribute(rate_plan, "minimum_stay_nights")),
-                "maximum_occupancy": _serialize_value(_get_attribute(rate_plan, "maximum_occupancy")),
-                "included_services": _serialize_value(_get_attribute(rate_plan, "included_services", [])),
-                "conditions": _serialize_value(_get_attribute(rate_plan, "conditions", {})),
-                "modification_policy": _serialize_value(_get_attribute(rate_plan, "modification_policy")),
-                "data_status": _serialize_value(_get_attribute(rate_plan, "data_status", "UNVERIFIED")),
+                "minimum_stay_nights": _serialize_value(
+                    _get_attribute(rate_plan, "minimum_stay_nights")
+                ),
+                "maximum_occupancy": _serialize_value(
+                    _get_attribute(rate_plan, "maximum_occupancy")
+                ),
+                "included_services": _serialize_value(
+                    _get_attribute(rate_plan, "included_services", [])
+                ),
+                "conditions": _serialize_value(
+                    _get_attribute(rate_plan, "conditions", {})
+                ),
+                "modification_policy": _serialize_value(
+                    _get_attribute(rate_plan, "modification_policy")
+                ),
+                "data_status": _serialize_value(
+                    _get_attribute(rate_plan, "data_status", "UNVERIFIED")
+                ),
             },
             "price": {
                 "nights": _serialize_value(
@@ -347,7 +453,13 @@ def serialize_prices(prices: Any) -> list[dict]:
                 "total_price": _serialize_value(
                     _get_attribute(price, "total_price")
                 ),
-                "data_status": _serialize_value(_get_attribute(price, "data_status", getattr(rate_plan, "data_status", "UNVERIFIED"))),
+                "data_status": _serialize_value(
+                    _get_attribute(
+                        price,
+                        "data_status",
+                        _get_attribute(rate_plan, "data_status", "UNVERIFIED"),
+                    )
+                ),
                 "daily_rates": serialized_daily_rates,
             },
         })
@@ -439,13 +551,27 @@ def serialize_hotel_facilities(facilities: Any) -> list[dict]:
             "code": _serialize_value(code),
             "description": _serialize_value(description),
             "is_available": _serialize_value(is_available),
-            "category": _serialize_value(_get_attribute(item, "category")),
-            "location": _serialize_value(_get_attribute(item, "location")),
-            "operating_hours": _serialize_value(_get_attribute(item, "operating_hours")),
-            "reservation_required": _serialize_value(_get_attribute(item, "reservation_required")),
-            "additional_charge": _serialize_value(_get_attribute(item, "additional_charge")),
-            "attributes": _serialize_value(_get_attribute(item, "attributes")),
-            "data_status": _serialize_value(_get_attribute(item, "data_status", "UNVERIFIED")),
+            "category": _serialize_value(
+                _get_attribute(item, "category")
+            ),
+            "location": _serialize_value(
+                _get_attribute(item, "location")
+            ),
+            "operating_hours": _serialize_value(
+                _get_attribute(item, "operating_hours")
+            ),
+            "reservation_required": _serialize_value(
+                _get_attribute(item, "reservation_required")
+            ),
+            "additional_charge": _serialize_value(
+                _get_attribute(item, "additional_charge")
+            ),
+            "attributes": _serialize_value(
+                _get_attribute(item, "attributes")
+            ),
+            "data_status": _serialize_value(
+                _get_attribute(item, "data_status", "UNVERIFIED")
+            ),
         })
 
     return serialized
@@ -516,82 +642,313 @@ def build_llm_context(
     )
 
 
+# =========================================================
+# 10. Customer context helpers
+# =========================================================
+
 def _customer_hotel_identity(hotel: Any) -> dict | None:
     if hotel is None:
         return None
+
     if isinstance(hotel, dict):
-        return {
+        identity = {
             key: _serialize_value(hotel.get(key))
-            for key in ("name", "brand", "city", "data_status", "profile_data_status")
-            if hotel.get(key)
+            for key in (
+                "id",
+                "city_id",
+                "name",
+                "brand",
+                "city",
+                "data_status",
+                "profile_data_status",
+            )
+            if hotel.get(key) is not None
         }
-    raw = serialize_hotel(hotel)
-    return {key: raw.get(key) for key in ("name", "brand", "city", "data_status", "profile_data_status") if raw.get(key)}
+        return identity or None
+
+    raw = serialize_hotel(hotel) or {}
+
+    identity = {
+        key: raw.get(key)
+        for key in (
+            "id",
+            "city_id",
+            "name",
+            "brand",
+            "city",
+            "data_status",
+            "profile_data_status",
+        )
+        if raw.get(key) is not None
+    }
+
+    # city_id may live on the ORM object even when serialize_hotel omits it.
+    if identity.get("city_id") is None:
+        city_id = _get_attribute(hotel, "city_id")
+
+        if city_id is None:
+            city_obj = _get_attribute(hotel, "city")
+
+            if city_obj is not None and not isinstance(city_obj, str):
+                city_id = _get_attribute(city_obj, "id")
+
+        if city_id is not None:
+            identity["city_id"] = _serialize_value(city_id)
+
+    return identity or None
 
 
 def _customer_room_record(item: Any) -> dict | None:
-    room = _get_attribute(item, "room_type") or _get_attribute(item, "room")
+    room = (
+        _get_attribute(item, "room_type")
+        or _get_attribute(item, "room")
+    )
+
     if room is None:
         return None
 
     description = _get_attribute(room, "description")
+
     internal_quality_note = (
         isinstance(description, str)
         and "demo data" in description.casefold()
     )
-    room_features = serialize_features(_get_attribute(item, "features", []))
+
+    room_features = serialize_features(
+        _get_attribute(item, "features", [])
+    )
+
     details = {}
+
     for field in (
-        "accommodation_type", "room_category", "bedroom_count",
-        "max_adults", "max_children", "room_size_sqm", "bed_type",
-        "view_type", "has_balcony", "has_terrace", "bathroom_count",
-        "max_occupancy", "has_living_area", "has_dining_area",
-        "has_kitchenette", "has_private_pool", "smoking_policy",
-        "accessibility_information", "included_services",
-        "pool_access_type", "pool_access_details", "pool_access_details_ar",
+        "accommodation_type",
+        "room_category",
+        "bedroom_count",
+        "max_adults",
+        "max_children",
+        "room_size_sqm",
+        "bed_type",
+        "view_type",
+        "has_balcony",
+        "has_terrace",
+        "bathroom_count",
+        "max_occupancy",
+        "has_living_area",
+        "has_dining_area",
+        "has_kitchenette",
+        "has_private_pool",
+        "smoking_policy",
+        "accessibility_information",
+        "included_services",
+        "pool_access_type",
+        "pool_access_details",
+        "pool_access_details_ar",
         "description_ar",
-        "indoor_amenities", "outdoor_amenities", "family_features",
-        "distinguishing_features", "comparison_description",
-        "comparison_description_ar", "unit_count",
+        "indoor_amenities",
+        "outdoor_amenities",
+        "family_features",
+        "distinguishing_features",
+        "comparison_description",
+        "comparison_description_ar",
+        "unit_count",
     ):
         value = _get_attribute(room, field)
+
         if value is not None:
             details[field] = _serialize_value(value)
-    # An internal quality marker invalidates that description, not unrelated
-    # structured columns or independently linked features.
+
+    # An internal quality marker invalidates that description,
+    # not unrelated structured columns or independently linked features.
     if description and not internal_quality_note:
         details["description"] = _serialize_value(description)
 
     all_detail_fields = (
-        "accommodation_type", "room_category", "bedroom_count",
-        "max_adults", "max_children", "room_size_sqm", "bed_type",
-        "view_type", "has_balcony", "has_terrace", "description",
+        "accommodation_type",
+        "room_category",
+        "bedroom_count",
+        "max_adults",
+        "max_children",
+        "room_size_sqm",
+        "bed_type",
+        "view_type",
+        "has_balcony",
+        "has_terrace",
+        "description",
         "description_ar",
     )
+
     unconfirmed_details = [
-        field for field in all_detail_fields
+        field
+        for field in all_detail_fields
         if field not in details
     ]
 
-    availability = serialize_availability(_get_attribute(item, "availability"))
-    prices = serialize_prices(_get_attribute(item, "prices", []))
+    availability = serialize_availability(
+        _get_attribute(item, "availability")
+    )
+
+    prices = serialize_prices(
+        _get_attribute(item, "prices", [])
+    )
+
     return {
-        "name": _serialize_value(_get_attribute(room, "name")),
-        "name_ar": _serialize_value(_get_attribute(room, "name_ar")),
-        "property": _serialize_value(_get_attribute(_get_attribute(item, "hotel"), "name")),
-        "data_status": _serialize_value(_get_attribute(room, "data_status", "UNVERIFIED")),
+        "name": _serialize_value(
+            _get_attribute(room, "name")
+        ),
+        "name_ar": _serialize_value(
+            _get_attribute(room, "name_ar")
+        ),
+        "property": _serialize_value(
+            _get_attribute(
+                _get_attribute(item, "hotel"),
+                "name",
+            )
+        ),
+        "data_status": _serialize_value(
+            _get_attribute(room, "data_status", "UNVERIFIED")
+        ),
         "verified_features": room_features,
-        "features_status": "confirmed" if room_features else "unknown",
+        "features_status": (
+            "confirmed" if room_features else "unknown"
+        ),
         "verified_details": details,
         "unconfirmed_details": unconfirmed_details,
-        "details_status": "from_database" if details or room_features else "unknown",
+        "details_status": (
+            "from_database"
+            if details or room_features
+            else "unknown"
+        ),
         "availability": {
-            "status": "confirmed" if isinstance(availability, dict) and availability.get("is_available") is not None else "unknown",
+            "status": (
+                "confirmed"
+                if isinstance(availability, dict)
+                and availability.get("is_available") is not None
+                else "unknown"
+            ),
             "result": availability,
         },
-        "pricing": {"status": "confirmed" if prices else "unknown", "results": prices},
+        "pricing": {
+            "status": "confirmed" if prices else "unknown",
+            "results": prices,
+        },
     }
 
+
+# =========================================================
+# 11. RAG evidence serialization and validation
+# =========================================================
+
+def _serialize_rag_supporting_evidence(
+    items: Any,
+    hotel: Any = None,
+) -> list[dict]:
+    """
+    Prepare validated, hotel-scoped RAG passages for the response model.
+
+    A passage must have:
+    - Non-empty descriptive text.
+    - A valid source_type.
+    - A valid source_id.
+
+    Passages belonging to another confirmed hotel or city are rejected.
+
+    RAG is restricted to descriptive and knowledge claims.
+    Structured commercial facts must come from the database.
+    """
+
+    if not items:
+        return []
+
+    scope_hotel_id = _get_attribute(hotel, "id")
+    scope_city_id = _get_attribute(hotel, "city_id")
+
+    if scope_city_id is None:
+        city_obj = _get_attribute(hotel, "city")
+
+        if city_obj is not None and not isinstance(city_obj, str):
+            scope_city_id = _get_attribute(city_obj, "id")
+
+    serialized: list[dict] = []
+
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+
+        text = item.get("text")
+        source_type = item.get("source_type")
+        source_id = item.get("source_id")
+
+        # Reject passages without usable text.
+        if not isinstance(text, str) or not text.strip():
+            continue
+
+        # Reject passages without provenance.
+        if not isinstance(source_type, str) or not source_type.strip():
+            continue
+
+        if source_id is None or not str(source_id).strip():
+            continue
+
+        item_hotel_id = item.get("hotel_id")
+
+        # Reject evidence belonging to another hotel.
+        if (
+            scope_hotel_id is not None
+            and item_hotel_id is not None
+            and str(item_hotel_id) != str(scope_hotel_id)
+        ):
+            continue
+
+        item_city_id = item.get("city_id")
+
+        # Reject evidence belonging to another city.
+        if (
+            scope_city_id is not None
+            and item_city_id is not None
+            and str(item_city_id) != str(scope_city_id)
+        ):
+            continue
+
+        # Normalize source references.
+        source_refs = []
+
+        for ref in item.get("source_refs") or []:
+            if not isinstance(ref, dict):
+                continue
+
+            ref_type = ref.get("source_type")
+            ref_id = ref.get("source_id")
+
+            if (
+                isinstance(ref_type, str)
+                and ref_type.strip()
+                and ref_id is not None
+                and str(ref_id).strip()
+            ):
+                source_refs.append({
+                    "source_type": ref_type.strip(),
+                    "source_id": str(ref_id).strip(),
+                })
+
+        serialized.append({
+            "text": text.strip()[:2000],
+            "hotel_id": _serialize_value(item_hotel_id),
+            "hotel_name": _serialize_value(item.get("hotel_name")),
+            "city_id": _serialize_value(item_city_id),
+            "city_en": _serialize_value(item.get("city_en")),
+            "source_type": source_type.strip(),
+            "source_id": str(source_id).strip(),
+            "source_refs": source_refs,
+            "kind": _serialize_value(item.get("kind")),
+            "score": _serialize_value(item.get("score")),
+        })
+
+    return serialized
+
+
+# =========================================================
+# 12. Customer response context builder
+# =========================================================
 
 def build_customer_response_context(
     *,
@@ -603,24 +960,48 @@ def build_customer_response_context(
     hotel_facilities: Any = None,
     additional_data: Any = None,
 ) -> str:
-    """Serialize only concise dialogue context and customer-safe DB facts."""
+    """
+    Serialize concise dialogue context and customer-safe DB facts.
+
+    RAG evidence is exposed separately through
+    retrieved_knowledge_evidence, while the existing
+    rag_supporting_evidence field is retained for compatibility.
+    """
+
     dialogue = []
+
     for item in conversation_history or []:
         sender = _get_attribute(item, "sender_type", "UNKNOWN")
         content = _get_attribute(item, "content", "")
-        # Keep BOTH sides for resolving references such as "the second one" and "why?".
-        # Assistant text is dialogue only; verified_database_facts remains the source of facts.
+
+        # Keep BOTH sides for resolving references such as
+        # "the second one" and "why?".
+        # Assistant text is dialogue only;
+        # verified_database_facts remains the source of facts.
         if sender == "CUSTOMER" and content:
-            dialogue.append({"role": "customer", "message": str(content)[-400:]})
+            dialogue.append({
+                "role": "customer",
+                "message": str(content)[-400:],
+            })
+
         elif sender == "ASSISTANT" and content:
-            dialogue.append({"role": "assistant", "message": str(content)[:500]})
+            dialogue.append({
+                "role": "assistant",
+                "message": str(content)[:500],
+            })
 
     room_records = [
-        result for result in (_customer_room_record(item) for item in (room_results or []))
+        result
+        for result in (
+            _customer_room_record(item)
+            for item in (room_results or [])
+        )
         if result is not None
     ]
+
     facilities = serialize_hotel_facilities(hotel_facilities)
     extra = additional_data or {}
+
     if _get_attribute(extra, "catalog_only"):
         room_records = [
             {
@@ -630,126 +1011,318 @@ def build_customer_response_context(
             }
             for item in room_records
         ]
+
     hotel_catalog = (
         _get_attribute(extra, "registered_hotels")
         or _get_attribute(extra, "registered_branches")
         or _get_attribute(extra, "matching_branches")
         or []
     )
-    policy_records = _get_attribute(extra, "hotel_policies") or _get_attribute(extra, "policies") or []
+
+    policy_records = (
+        _get_attribute(extra, "hotel_policies")
+        or _get_attribute(extra, "policies")
+        or []
+    )
+
     promotion_records = _get_attribute(extra, "promotions") or []
     transport_airports = _get_attribute(extra, "airports") or []
-    from app.services.hotel_operations_service import has_displayable_transfer_options
-    transport_available = has_displayable_transfer_options(transport_airports)
+
+    from app.services.hotel_operations_service import (
+        has_displayable_transfer_options,
+    )
+
+    transport_available = has_displayable_transfer_options(
+        transport_airports
+    )
+
     room_feature_query = _get_attribute(extra, "room_feature_query")
+
+    rag_supporting_evidence = _serialize_rag_supporting_evidence(
+        _get_attribute(extra, "rag_evidence"),
+        hotel,
+    )
+
     stay_preferences = {}
-    for field in ("check_in", "check_out", "adults", "children", "rooms"):
+
+    for field in (
+        "check_in",
+        "check_out",
+        "adults",
+        "children",
+        "rooms",
+    ):
         value = _get_attribute(booking_context, field)
+
         if value is not None:
             stay_preferences[field] = _serialize_value(value)
 
     def fact_status(data: Any) -> str:
         return "confirmed" if data else "unknown"
 
+    serialized_hotel = serialize_hotel(hotel) or {}
+
     context = {
-        "task": _get_attribute(extra, "answer_type") or _get_attribute(extra, "search_type") or "hotel_information",
+        "task": (
+            _get_attribute(extra, "answer_type")
+            or _get_attribute(extra, "search_type")
+            or "hotel_information"
+        ),
         "current_customer_message": customer_message,
-        "language": "Arabic" if re.search(r"[\u0600-\u06ff]", customer_message) else "English",
+        "language": (
+            "Arabic"
+            if re.search(r"[\u0600-\u06ff]", customer_message)
+            else "English"
+        ),
         "relevant_conversation_history": dialogue[-15:],
         "confirmed_hotel": _customer_hotel_identity(hotel),
+
+        # Independent RAG evidence contract.
+        "retrieved_knowledge_evidence": {
+            "status": (
+                "available"
+                if rag_supporting_evidence
+                else "not_retrieved"
+            ),
+            "items": rag_supporting_evidence,
+        },
+
         "stay_preferences": stay_preferences,
         "sample_data_present": _contains_sample_data({
-            "hotel": serialize_hotel(hotel),
+            "hotel": serialized_hotel,
             "rooms": room_records,
             "facilities": facilities,
             "additional": extra,
         }),
+
         "verified_database_facts": {
-            "hotel_profile": serialize_hotel(hotel) or {"status": "unknown"},
+            "hotel_profile": serialized_hotel or {
+                "status": "unknown"
+            },
+
             "hotel_contact": {
-                "official_website": (serialize_hotel(hotel) or {}).get("official_website_url"),
-                "phone": (serialize_hotel(hotel) or {}).get("phone"),
-                "email": (serialize_hotel(hotel) or {}).get("email"),
-                "sample_contacts": _get_attribute(hotel, "sample_contacts") or [
-                    {
-                        "type": _get_attribute(contact, "contact_type"),
-                        "value": _get_attribute(contact, "contact_value"),
-                        "data_status": _get_attribute(contact, "data_status", "UNVERIFIED"),
-                    }
-                    for contact in (_get_attribute(hotel, "contacts", []) or [])
-                    if _get_attribute(contact, "data_status") == "SAMPLE"
-                ],
-                "google_maps_url": (serialize_hotel(hotel) or {}).get("google_maps_url"),
-                "data_status": (serialize_hotel(hotel) or {}).get("data_status", "UNVERIFIED"),
+                "official_website": serialized_hotel.get(
+                    "official_website_url"
+                ),
+                "phone": serialized_hotel.get("phone"),
+                "email": serialized_hotel.get("email"),
+                "sample_contacts": (
+                    _get_attribute(hotel, "sample_contacts")
+                    or [
+                        {
+                            "type": _get_attribute(
+                                contact,
+                                "contact_type",
+                            ),
+                            "value": _get_attribute(
+                                contact,
+                                "contact_value",
+                            ),
+                            "data_status": _get_attribute(
+                                contact,
+                                "data_status",
+                                "UNVERIFIED",
+                            ),
+                        }
+                        for contact in (
+                            _get_attribute(hotel, "contacts", []) or []
+                        )
+                        if _get_attribute(
+                            contact,
+                            "data_status",
+                        ) == "SAMPLE"
+                    ]
+                ),
+                "google_maps_url": serialized_hotel.get(
+                    "google_maps_url"
+                ),
+                "data_status": serialized_hotel.get(
+                    "data_status",
+                    "UNVERIFIED",
+                ),
             },
+
             "hotel_catalog": {
-                "status": "confirmed" if hotel_catalog else "unknown",
+                "status": (
+                    "confirmed" if hotel_catalog else "unknown"
+                ),
                 "items": [
-                    {key: hotel.get(key) for key in ("name", "city") if hotel.get(key)}
-                    for hotel in hotel_catalog
-                    if isinstance(hotel, dict)
+                    {
+                        key: hotel_item.get(key)
+                        for key in ("name", "city")
+                        if hotel_item.get(key)
+                    }
+                    for hotel_item in hotel_catalog
+                    if isinstance(hotel_item, dict)
                 ],
             },
+
             "room_catalog": {
                 "status": fact_status(room_records),
                 "specifications_status": (
                     "unknown"
-                    if room_records and all(item.get("details_status") == "unknown" for item in room_records)
+                    if room_records
+                    and all(
+                        item.get("details_status") == "unknown"
+                        for item in room_records
+                    )
                     else "confirmed"
                 ),
                 "items": room_records,
             },
-            "room_feature_query": _serialize_value(room_feature_query) if room_feature_query else {"status": "unknown"},
-            "hotel_facilities": {"status": fact_status(facilities), "items": facilities},
-            "hotel_dining": {
-                "status": fact_status((_get_attribute(extra, "restaurants") or []) + (_get_attribute(extra, "meal_plans") or [])),
-                "restaurants": _serialize_value(_get_attribute(extra, "restaurants") or []),
-                "meal_plans": _serialize_value(_get_attribute(extra, "meal_plans") or []),
-                "items": _serialize_value(_get_attribute(extra, "restaurants") or []),
+
+            "room_feature_query": (
+                _serialize_value(room_feature_query)
+                if room_feature_query
+                else {"status": "unknown"}
+            ),
+
+            # Retained for compatibility with existing consumers.
+            "rag_supporting_evidence": {
+                "status": (
+                    "confirmed"
+                    if rag_supporting_evidence
+                    else "unknown"
+                ),
+                "usage": "descriptive_and_knowledge_only",
+                "items": rag_supporting_evidence,
             },
+
+            "hotel_facilities": {
+                "status": fact_status(facilities),
+                "items": facilities,
+            },
+
+            "hotel_dining": {
+                "status": fact_status(
+                    (_get_attribute(extra, "restaurants") or [])
+                    + (_get_attribute(extra, "meal_plans") or [])
+                ),
+                "restaurants": _serialize_value(
+                    _get_attribute(extra, "restaurants") or []
+                ),
+                "meal_plans": _serialize_value(
+                    _get_attribute(extra, "meal_plans") or []
+                ),
+                "items": _serialize_value(
+                    _get_attribute(extra, "restaurants") or []
+                ),
+            },
+
             "hotel_transport": {
-                "status": "confirmed" if transport_available else "unknown",
+                "status": (
+                    "confirmed" if transport_available else "unknown"
+                ),
                 "airports": _serialize_value(transport_airports),
             },
+
             "room_inventory": {
-                "status": fact_status(_get_attribute(extra, "room_inventory") or {}),
-                "details": _serialize_value(_get_attribute(extra, "room_inventory") or {}),
+                "status": fact_status(
+                    _get_attribute(extra, "room_inventory") or {}
+                ),
+                "details": _serialize_value(
+                    _get_attribute(extra, "room_inventory") or {}
+                ),
             },
+
             "hotel_faqs": {
-                "status": fact_status(_get_attribute(extra, "faqs") or []),
-                "items": _serialize_value(_get_attribute(extra, "faqs") or []),
+                "status": fact_status(
+                    _get_attribute(extra, "faqs") or []
+                ),
+                "items": _serialize_value(
+                    _get_attribute(extra, "faqs") or []
+                ),
             },
-            "pricing": {"status": "confirmed" if any((r.get("pricing") or {}).get("results") for r in room_records) else "unknown"},
-            "availability": {"status": "confirmed" if any((r.get("availability") or {}).get("status") == "confirmed" for r in room_records) else "unknown"},
+
+            "pricing": {
+                "status": (
+                    "confirmed"
+                    if any(
+                        (room.get("pricing") or {}).get("results")
+                        for room in room_records
+                    )
+                    else "unknown"
+                )
+            },
+
+            "availability": {
+                "status": (
+                    "confirmed"
+                    if any(
+                        (room.get("availability") or {}).get("status")
+                        == "confirmed"
+                        for room in room_records
+                    )
+                    else "unknown"
+                )
+            },
+
             "promotions": {
-                "status": "confirmed" if _get_attribute(extra, "promotions_checked") else fact_status(promotion_records),
+                "status": (
+                    "confirmed"
+                    if _get_attribute(extra, "promotions_checked")
+                    else fact_status(promotion_records)
+                ),
                 "items": _serialize_value(promotion_records),
             },
-            "hotel_policies": {"status": fact_status(policy_records), "items": _serialize_value(policy_records)},
+
+            "hotel_policies": {
+                "status": fact_status(policy_records),
+                "items": _serialize_value(policy_records),
+            },
         },
+
         "backend_result_metadata": {
             key: _serialize_value(_get_attribute(extra, key))
             for key in (
-                "requested_facility", "facility_information_found",
-                "requested_information", "missing_fields", "invalid_dates",
-                "invalid_guest_counts", "registered_room_count",
-                "matching_branches", "customer_must_select_branch", "search_type",
-                "nights", "rooms_requested", "currency", "availability_summary",
-                "reservation_created", "reservation_confirmed", "response_type",
+                "requested_facility",
+                "facility_information_found",
+                "requested_information",
+                "missing_fields",
+                "invalid_dates",
+                "invalid_guest_counts",
+                "registered_room_count",
+                "matching_branches",
+                "customer_must_select_branch",
+                "search_type",
+                "nights",
+                "rooms_requested",
+                "currency",
+                "availability_summary",
+                "reservation_created",
+                "reservation_confirmed",
+                "response_type",
             )
             if _get_attribute(extra, key) is not None
         },
     }
-    return json.dumps(context, ensure_ascii=False, separators=(",", ":"))
 
+    return json.dumps(
+        context,
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+
+
+# =========================================================
+# 13. Sample data detection
+# =========================================================
 
 def _contains_sample_data(value: Any) -> bool:
     if isinstance(value, dict):
         return any(
-            (key == "data_status" and str(item).upper() == "SAMPLE")
+            (
+                key == "data_status"
+                and str(item).upper() == "SAMPLE"
+            )
             or _contains_sample_data(item)
             for key, item in value.items()
         )
+
     if isinstance(value, (list, tuple)):
-        return any(_contains_sample_data(item) for item in value)
+        return any(
+            _contains_sample_data(item)
+            for item in value
+        )
+
     return False
